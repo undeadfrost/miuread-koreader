@@ -2518,28 +2518,26 @@ function DownloadTask:start(book, options, on_progress, on_done, restart_count)
                         -- continuing its independently fallible Web pass.
                         percent = 0.94 + 0.05 * math.max(0,math.min(1,
                             (tonumber(current) or 0)/math.max(1,tonumber(total) or 1)))
-                    elseif total and total > 0 then
-                        local base = (math.max(1, current) - 1) / total
-                        local step = 0
-                        if stage == "resume" then step = 0.90
-                        elseif stage == "content" then step = 0.08
-                        elseif stage == "underlines" then step = 0.35
-                        elseif stage == "thoughts" then step = 0.55
-                        elseif stage == "footnotes" then step = 0.75
-                        elseif stage == "images" then step = 0.88 end
-                        percent = math.min(0.85, base * 0.85 + step / total)
+                    elseif detail.completed_chapters~=nil then
+                        local required=tonumber(detail.required_chapters) or 0
+                        percent=required>0 and 0.84*math.min(1,detail.completed_chapters/required) or 0
                     end
                     if stage == "package" then
                         detail.message = detail.message or "正在低内存生成并验证 EPUB"
                     end
                     if percent ~= nil then
-                        percent = math.max(last_progress_percent or 0, percent)
+                        if detail.completed_chapters==nil then
+                            percent = math.max(last_progress_percent or 0, percent)
+                        end
                         last_progress_percent = percent
                     end
                     emit{
                         stage = stage,
                         current = current,
                         total = total,
+                        completed_chapters = detail.completed_chapters,
+                        required_chapters = detail.required_chapters,
+                        restricted_chapters = detail.restricted_chapters,
                         chapter = chapter,
                         batch = detail.batch,
                         batch_total = detail.batches,

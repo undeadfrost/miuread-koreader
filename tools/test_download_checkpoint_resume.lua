@@ -50,6 +50,9 @@ local function process(cache,chapter)
     local chapters_from_checkpoint=0
     local function respect_reader_priority() end
     local function progress() end
+    local function mark_complete(uid)
+        failure_map[uid],restricted_map[uid]=nil,nil
+    end
 ]]
 local exposed=context..run..[[
         return body,style,entry
@@ -75,4 +78,15 @@ final(cache,chapter,"<p>final</p>",nil,"rebuilt stylesheet")
 assert(process(cache,chapter)==true)
 files[cache.root.."/"..assets["1"][1].file]="truncated"
 assert(not process(cache,chapter) and cache.manifest.chapters["1"]==nil and resets==old_resets+1)
+local task_file=assert(io.open("miuread.koplugin/miuread/download_task.lua","rb"))
+source=task_file:read("*a")
+task_file:close()
+local stage_progress=extract('                    local percent\n                    if stage == "package" then',
+    '                    if stage == "package" then\n                        detail.message')
+local percent=assert(loadstring("return function(stage, current, total, detail)\n"
+    ..stage_progress.."\nreturn percent end"))()
+assert(percent("content",62,62,{completed_chapters=0,required_chapters=62})==0)
+assert(percent("resume",62,62,{completed_chapters=31,required_chapters=62})==0.42)
+assert(percent("resume",62,62,{completed_chapters=62,required_chapters=62})<0.85)
+assert(percent("package",62,62,{package_fraction=0})==0.85)
 print("Interrupted or damaged final XHTML rebuilds from the verified base, while truncated images invalidate only their chapter")

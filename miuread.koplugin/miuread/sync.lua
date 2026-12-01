@@ -4617,7 +4617,10 @@ function Sync:start(reason)
         self.state="stopped"
         self.last_stage="当前文件未启用阅读时间同步"
         logger.info("[MiuRead][ReadReport] disabled by file metadata",
-            "book=",tostring(record.book and record.book.book_id or ""))
+            "book=",tostring(record.book and record.book.book_id or ""),
+            "format=",tostring(record.record and record.record.document_format or ""),
+            "pdf_version=",tostring(record.record and record.record.pdf_book_version or ""),
+            "content_mode=",tostring(record.record and record.record.eink_content_mode or ""))
         return false,"当前文件未启用阅读时间同步"
     end
     if self.suspended then return false,"设备已休眠" end

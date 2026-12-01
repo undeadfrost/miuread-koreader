@@ -417,11 +417,20 @@ local function install_home_screensaver_patch()
         local host=reader or FileManager.instance
         if not host then host=home_native_host() end
         local bookinfo=host and host.bookinfo or nil
+        if not (bookinfo and type(bookinfo.getCoverImage)=="function") then
+            local ok,standard=pcall(require,"apps/filemanager/filemanagerbookinfo")
+            bookinfo=ok and standard or nil
+        end
         if not (bookinfo and type(bookinfo.getCoverImage)=="function") then return nil,path end
         local document_arg=(reader_path and reader_path==path) and document or nil
         local cover_ok,image=pcall(bookinfo.getCoverImage,bookinfo,document_arg,path)
         if cover_ok and image then return image,path end
         return nil,path
+    end
+
+    local function online_cover_path(path)
+        local owner=home_owner()
+        return owner and owner.store and require("miuread.online_cache").is_online_file(owner.store,path)
     end
 
     local function apply_direct_cover(manager,sources,style,book_file)
@@ -434,7 +443,10 @@ local function install_home_screensaver_patch()
         -- Compare MiuRead's original file candidates with KOReader's own cover
         -- for the same book. The largest decoded source wins; a smaller network
         -- cover can therefore never hide a sharper EPUB/custom/BookInfo cover.
-        local native_image,native_path=native_cover_for_path(book_file)
+        local native_image,native_path
+        if not online_cover_path(book_file) then
+            native_image,native_path=native_cover_for_path(book_file)
+        end
         local image,meta,err=CoverRender.render_screen(sources,width,height,style,native_image,
             native_image and ("koreader-native:"..tostring(native_path or "current")) or nil)
         release_image(native_image)
@@ -504,6 +516,7 @@ local function install_home_screensaver_patch()
     Screensaver._miuread_original_setup=original
     Screensaver.setup=function(manager,...)
         local args={n=select("#",...),...}
+        local sleep_event=args[1]==nil or args[1]=="suspend"
         local current=HomeView.current()
         local opts=current and current.opts or nil
         -- The visual lock can precede Plugin:onSuspend by seconds on Kindle.
@@ -532,7 +545,7 @@ local function install_home_screensaver_patch()
         local enabled=(opts and opts.lockscreen_enabled~=false)
         if not opts then enabled=HOME_SESSION.lockscreen_recent_enabled~=false end
         local use_home_target=enabled and (HomeView.is_shown() or HOME_READER_ORIGIN)
-        local sources=use_home_target and collect_sources(opts) or {}
+        local sources={}
         local style=tostring((opts and opts.lockscreen_style) or HOME_SESSION.lockscreen_style or "frame")
         if style~="frame" and style~="fit" and style~="fill" and style~="receipt" and style~="dash" then style="frame" end
         -- beta.18: the persisted provider is the single source of truth for
@@ -551,11 +564,27 @@ local function install_home_screensaver_patch()
         local FileManager=require("apps/filemanager/filemanager")
         local reader_ui=ReaderUI.instance
         local native_ui=reader_ui or FileManager.instance
+        use_home_target=enabled and (use_home_target or (reader_ui and reader_ui.document~=nil))
+        if use_home_target then sources=collect_sources(opts) end
         local source_file=normalized_reader_file((opts and opts.screensaver_book_file) or HOME_SESSION.screensaver_book_file)
+        if #sources==0 and (not source_file or lfs.attributes(source_file,"mode")~="file") then
+            local recent=HOME_SESSION.recent_read_snapshot
+            local recent_path=normalized_reader_file(recent and recent.file)
+            if recent_path and (lfs.attributes(recent_path,"mode")=="file"
+                or (owner and type(owner._is_recent_resource)=="function"
+                    and not owner:_is_recent_resource(recent_path,recent.book_id or recent.bookId))) then
+                source_file=recent_path
+            else source_file=normalized_reader_file(G_reader_settings:readSetting("lastfile")) end
+            sources={}
+            if owner and source_file then
+                local ok,result=pcall(owner._home_lockscreen_sources_for_reader,owner,source_file)
+                if ok and type(result)=="table" then sources=result end
+            end
+        end
         if reader_ui and reader_ui.document then
             local reader_file=normalized_reader_file(reader_ui.document.file
                 or (reader_ui.document.getFilePath and reader_ui.document:getFilePath()) or nil)
-            if reader_file and (not source_file or reader_file~=source_file) then
+            if reader_file and (reader_file~=source_file or #sources==0) then
                 -- The reader changed books without rebuilding the parked Home.
                 -- Drop stale sources first, then rebuild only from the current
                 -- Reader file/book identity so the previous book can never leak.
@@ -576,7 +605,7 @@ local function install_home_screensaver_patch()
             -- Screensaver.setup is presentation-only. Do not suspend Home or
             -- freeze background producers here; Plugin:onSuspend owns the
             -- lifecycle transition exactly once after KOReader commits suspend.
-            if args.n==0 and use_home_target then
+            if sleep_event and use_home_target then
                 if style=="receipt" or style=="dash" then
                     -- 外部壁纸：由 InkStain / DashWallpaper 维护屏保图片与设置，
                     -- miuread 不干预，让原版 Screensaver.setup 正常执行。
@@ -594,6 +623,9 @@ local function install_home_screensaver_patch()
                         logger.info("[MiuRead][Lockscreen] home takeover committed",
                             "book=",tostring(source_file or ""),"host=",host and "filemanager" or "home")
                         return
+                    end
+                    if online_cover_path(source_file) then
+                        return emergency_native_fallback(manager,current,host,"online_cover_unavailable")
                     end
                 end
             end
@@ -616,7 +648,7 @@ local function install_home_screensaver_patch()
 
         local native_ok,native_result=call_original(manager,args,nil)
         if not native_ok then error(native_result) end
-        if args.n==0 and use_home_target then
+        if sleep_event and use_home_target then
             if style=="receipt" or style=="dash" then
                 -- 外部壁纸：不覆盖插件已经准备好的 document_cover 设置，
                 -- InkStain 插件的 onSuspend 会自行设置 document_cover + PNG 路径，
@@ -626,7 +658,7 @@ local function install_home_screensaver_patch()
                 if not apply_direct_cover(manager,sources,style,source_file) then
                     logger.info("[MiuRead][Lockscreen] takeover=false fallback=koreader",
                         "reason=miuread_cover_unavailable","mode=",tostring(manager.screensaver_type or ""))
-                    if tostring(manager.screensaver_type or "")=="disable" then
+                    if tostring(manager.screensaver_type or "")=="disable" or online_cover_path(source_file) then
                         emergency_native_fallback(manager,reader_ui or current,nil,"reader_cover_unavailable_disable")
                     end
                 end
@@ -6143,6 +6175,9 @@ function Plugin:_home_lockscreen_sources(book)
     if type(book.local_record)=="table" then add(book.local_record.cover_path) end
     local id=tostring(book.bookId or book.book_id or "")
     if id~="" then
+        if id:match("^[%w_%-]+$") and self.store and self.store.covers_dir then
+            add(self.store.covers_dir.."/"..id..".jpg")
+        end
         -- Reader snapshots do not always carry cover_path even though Home has
         -- already cached the cover. cover_index is the durable bookId -> file
         -- mapping, so use it before falling back to older book/variant records.
@@ -6192,7 +6227,11 @@ function Plugin:_schedule_online_reader_cover(book,record)
     local owner=home_owner() or self
     local home=owner:_home_preferences()
     if home.lockscreen_recent==false or (home.lockscreen_provider and home.lockscreen_provider~="native") then return end
-    if #owner:_home_lockscreen_sources{file=path,bookId=id,cover_path=record.cover_path}>0 then return end
+    local sources=owner:_home_lockscreen_sources{file=path,bookId=id,cover_path=record.cover_path}
+    if #sources>0 then
+        owner:_home_update_lockscreen_session{file=path,bookId=id,cover_path=sources[1]}
+        return
+    end
     local pending=HOME_SESSION.online_cover_work
     if pending then
         if pending.id==id then return end
@@ -6699,14 +6738,6 @@ function Plugin:time_display_settings_menu()
         {text="当前时间",post_text=self:_display_time("%Y-%m-%d %H:%M"),enabled=false},
         {text="说明",post_text="只调整觅阅显示 不修改 Kindle 系统时钟",enabled=false},
     }
-end
-
-function Plugin:_toggle_home_lockscreen()
-    local home,preferences=self:_home_preferences()
-    home.lockscreen_recent=home.lockscreen_recent==false
-    self:_save_home_preferences(home,preferences)
-    self:_home_update_lockscreen_session(self._home_hero)
-    self:_refresh_home_view(home.lockscreen_recent and "主页锁屏将显示最近阅读封面" or "已恢复 KOReader 原锁屏设置","header")
 end
 
 local HOME_HEADER_KEYS={"title","account","wifi","bluetooth","battery","time","tools"}
@@ -9358,11 +9389,21 @@ function Plugin:_normalize_recent_authoritative_state(raw)
     return raw
 end
 
+function Plugin:_is_recent_resource(path,book_id)
+    if not LocalLibrary.is_resource_path(path) then return false end
+    local id=tostring(book_id or "")
+    if not id:match("^[%w_%-]+$") then return true end
+    path=LocalLibrary.normalize(path)
+    local uid=path:match("/([%w_%-]+)%-online%.epub$") or path:match("/([%w_%-]+)%-online%.txt$")
+    if not uid or not self.store or type(self.store.prefetch_book_path)~="function" then return true end
+    return not require("miuread.online_cache").matches(self.store,id,uid,path)
+end
+
 function Plugin:_recent_authoritative_state()
     local shared=HOME_SESSION.recent_authoritative_state
     if type(shared)=="table" and tonumber(shared.version)==2 then
         local shared_file=type(shared.current)=="table" and LocalLibrary.normalize(shared.current.file or "") or ""
-        if shared_file~="" and LocalLibrary.is_resource_path(shared_file) then
+        if shared_file~="" and self:_is_recent_resource(shared_file,shared.current.book_id or shared.current.bookId) then
             logger.info("[MiuRead][RecentState] stale resource session cleared",shared_file)
             HOME_SESSION.recent_authoritative_state=nil
             HOME_SESSION.recent_read_snapshot=nil
@@ -9374,7 +9415,7 @@ function Plugin:_recent_authoritative_state()
     local stored=self.store and self.store:get("recent_read_state",nil) or nil
     local stored_file=type(stored)=="table" and type(stored.current)=="table"
         and LocalLibrary.normalize(stored.current.file or "") or ""
-    if stored_file~="" and LocalLibrary.is_resource_path(stored_file) then
+    if stored_file~="" and self:_is_recent_resource(stored_file,stored.current.book_id or stored.current.bookId) then
         logger.info("[MiuRead][RecentState] stale resource record cleared",stored_file)
         stored={version=2,seq=math.max(0,tonumber(stored.seq or 0) or 0),current=nil}
         if self.store and self.store.set then self.store:set("recent_read_state",U.copy(stored)) end
@@ -9392,7 +9433,7 @@ function Plugin:_recent_authoritative_state()
         for _,item in ipairs(type(history.items)=="table" and history.items or {}) do
             local id,file=home_recent_item_identity(item)
             local stamp=normalized_home_time(item.read_at)
-            if file~="" and LocalLibrary.is_resource_path(file) then
+            if file~="" and self:_is_recent_resource(file,id) then
                 logger.info("[MiuRead][RecentState] migration resource skipped",file)
             elseif (id~="" or file~="") and stamp>0 then
                 local snapshot=self:_home_build_recent_snapshot(id,file,stamp,nil,nil)
@@ -13174,7 +13215,7 @@ function Plugin:_guard_native_koreader_menu(menu)
     return token
 end
 
-function Plugin:_show_native_koreader_menu()
+function Plugin:_show_native_koreader_menu(section_id)
     sync_home_session()
     if HOME_EXITING or UIManager._exit_code~=nil then return false end
     -- Ignore repeated taps while a native menu/settings visit is active. This
@@ -13205,6 +13246,21 @@ function Plugin:_show_native_koreader_menu()
             local ok,err=xpcall(function() menu:onShowMenu() end,debug.traceback)
             if ok then
                 self:_guard_native_koreader_menu(menu)
+                local touch_menu=section_id and menu.menu_container and menu.menu_container[1]
+                if touch_menu and type(touch_menu.switchMenuTab)=="function" and type(touch_menu.onMenuSelect)=="function" then
+                    local section_ok,section_err=pcall(function()
+                        for tab_index,tab in ipairs(touch_menu.tab_item_table or {}) do
+                            for _,item in ipairs(tab) do
+                                if item.id==section_id then
+                                    touch_menu:switchMenuTab(tab_index)
+                                    touch_menu:onMenuSelect(item)
+                                    return
+                                end
+                            end
+                        end
+                    end)
+                    if not section_ok then logger.warn("[MiuRead][Home] native menu section unavailable",tostring(section_err)) end
+                end
                 logger.info("[MiuRead][Home] native KOReader menu opened over MiuRead home")
                 return true
             end
@@ -16647,85 +16703,264 @@ function Plugin:_local_comment_enabled()
     local entry=self:_local_comment_entry()
     return entry and next(entry.books or {})~=nil or false
 end
-function Plugin:_local_bind_remote(book)
+function Plugin:_local_bind_remote(book,after_binding,verified,quiet)
     local path,upload=self:_comment_binding_key()
     if not path then return false end
     local id=tostring(book and (book.bookId or book.book_id) or "")
-    if id=="" or (upload and not id:match("^%d+$")) then
+    if id=="" or (upload and not require("miuread.local_book_binding").is_store_book_id(id)) then
         self:info("请选择有效的微信读书书城版");return false
     end
-    self:_request_catalog(book,"local-comment-catalog",function(rows)
+    local function bind(rows)
         if self:_comment_binding_key()~=path then return end
-        if #rows==0 then self:info("微信读书未返回有效章节目录，暂不能建立绑定") return end
+        if #rows==0 then
+            if not quiet then self:info("微信读书未返回有效章节目录，暂不能建立绑定") end
+            return
+        end
         local ok,err=self:_local_binding():bind(path,book,rows)
-        if not ok then self:info("保存绑定失败："..tostring(err)) return end
+        if not ok then
+            if not quiet then self:info("保存绑定失败："..tostring(err)) end
+            return
+        end
+        if verified and not self:_local_binding():assign(path,verified.upload_uid,id,verified.uid,false) then
+            if not quiet then self:info("已关联书城版，当前章映射未能保存") end
+            return
+        end
         self._local_comments_entry_cache=nil
         self:_refresh_comment_binding()
-        self:toast("已关联《"..tostring(book.title or id).."》("..tostring(#rows).." 章)",3)
-        self:_show_reader_comment_center()
-    end,{eink_only=upload~=nil,on_error=function(message) self:info("绑定失败："..tostring(message)) end})
+        if not quiet then self:toast("已关联《"..tostring(book.title or id).."》("..tostring(#rows).." 章)",3) end
+        if after_binding then after_binding() else self:_show_reader_comment_center() end
+    end
+    if verified then bind(verified.rows); return true end
+    return self:_request_catalog(book,"local-comment-catalog",bind,
+        {eink_only=upload~=nil,on_error=function(message) self:info("绑定失败："..tostring(message)) end})
 end
-function Plugin:_local_book_search(query)
+function Plugin:_local_book_search(query,after_binding,quiet)
     query=U.trim(tostring(query or ""))
     if query=="" then return end
-    if not self:require_login() or not self:is_online() then return end
+    if not (quiet and self:logged_in() or not quiet and self:require_login()) or not self:is_online() then return end
     local key,upload=self:_comment_binding_key()
     if not key then return end
+    local prefer_own=upload and after_binding and not self:_local_comment_enabled()
+    local local_rows,local_index,scope
+    local samples={}
+    local bound={}
+    if quiet and upload then
+        for _,book in pairs(self:_local_binding():books(key)) do bound[#bound+1]=book end
+    end
+    if upload and after_binding then
+        local_rows,local_index,scope=self:_comment_binding_chapters()
+        local bounds=scope and local_index and self:_comment_binding_bounds(scope,local_rows,local_index)
+        samples=require("miuread.reader_excerpt").chapter_samples(self.ui,Device.screen,bounds)
+    end
+    local marks=prefer_own and scope and self.comment_sync:load_marks(scope.book_id,scope.chapter_uid)
+    local own_marks=marks and os.time()-(tonumber(marks.updated_at) or 0)<1800 and #marks.underlines or nil
     local auth=U.copy(self.store:auth())
     local data_dir,temp_dir=self.store.data_dir,self.store.temp_dir
     local api_mode=require("miuread.api_transport").preference(self.store)
-    self:_run_interactive_network("local-book-search", "local-book-search",function()
+    return self:_run_interactive_network("local-book-search", "local-book-search",function()
         local store=interactive_child_store(auth,data_dir,temp_dir,api_mode)
-        local api=Api:new(Http:new(store),store)
+        local http=Http:new(store)
+        local api=Api:new(http,store)
         if upload then api=api:for_channel("eink") end
-        local ok,result=pcall(api.search,api,query,0,40)
+        local own_scope=prefer_own and scope and scope.chapter_uid~=""
+        local native_marks=own_scope and own_marks or nil
+        if own_scope and native_marks==nil then
+            local ok,value=pcall(api.underlines,api,scope.book_id,scope.chapter_uid)
+            if ok and type(value)=="table" and type(value.underlines)=="table"
+                and (not value.bookId or tostring(value.bookId)==scope.book_id)
+                and (not value.chapterUid or tostring(value.chapterUid)==scope.chapter_uid) then
+                local Range=require("miuread.annotations.range")
+                native_marks=0
+                for _,entry in ipairs(value.underlines) do
+                    local first,last=Range.parse(type(entry)=="table" and entry.range)
+                    if first and last and last>first then native_marks=native_marks+1 end
+                end
+            end
+            logger.info("[MiuRead][UploadComments] own chapter marks=",
+                native_marks==nil and "unavailable" or tostring(native_marks))
+        end
+        if native_marks and native_marks>0 then
+            local credentials,changed=store:snapshot()
+            return {request_ok=true,own_marks=native_marks,auth=credentials,auth_changed=changed}
+        end
+        local verified,candidates={},{}
+        local diagnostics={candidates=0,editions=0,samples=#samples,chapters=0,unavailable=0,verified=0,
+            returned=0,excluded=0,invalid=0,scopes={},search_errors=0}
+        local result,request_ok
+        do
+            local Map=require("miuread.local_chapter_map")
+            local Binding=require("miuread.local_book_binding")
+            local seen,matches={},{}
+            local function collect(value,request_scope)
+                local books,stats=Binding.search_books(value,upload)
+                diagnostics.scopes[#diagnostics.scopes+1]=tostring(request_scope).."="..stats.returned
+                for _,field in ipairs({"returned","excluded","invalid"}) do
+                    diagnostics[field]=diagnostics[field]+stats[field]
+                end
+                for _,book in ipairs(books) do
+                    if not seen[book.bookId] then
+                        seen[book.bookId]=true
+                        candidates[#candidates+1]=book
+                        if upload and (#bound>0 or Map.candidate_title(upload.title,book.title)) then
+                            matches[#matches+1]=book
+                        end
+                    end
+                end
+            end
+            local function search(term,request_scope)
+                local ok,value=pcall(api.search,api,term,0,40,request_scope)
+                if ok and type(value)=="table" then
+                    request_ok=true
+                    collect(value,request_scope)
+                else
+                    result=value
+                    diagnostics.search_errors=diagnostics.search_errors+1
+                    diagnostics.scopes[#diagnostics.scopes+1]=tostring(request_scope).."=error"
+                end
+            end
+            if #bound>0 then request_ok=true; collect({books=bound},"bound")
+            elseif upload then
+                search(query,0)
+                search(query,16)
+                if #matches==0 then search(query,10) end
+            else search(query,nil) end
+            local short=upload and after_binding and Map.book_search_title(query) or ""
+            if short~="" and short~=query and #matches==0 then
+                search(short,0)
+            end
+            diagnostics.candidates,diagnostics.editions=#candidates,#matches
+            if #samples>0 and local_index and scope and #matches>0 and #matches<=5 then
+                local reader=Reader:new(http,store)
+                local downloader=Downloader:new(reader,nil,nil,store,http)
+                for _,book in ipairs(matches) do
+                    local got,catalog=true,book.catalog
+                    if not catalog then
+                        local unused
+                        got,unused,catalog=pcall(downloader.catalog,downloader,book.bookId,{eink_only=true})
+                    end
+                    local remote={}
+                    for _,ch in ipairs(got and catalog or {}) do
+                        if not ch.structural then
+                            remote[#remote+1]={chapterUid=tostring(ch.chapterUid or ch.uid or ""),title=ch.title}
+                        end
+                    end
+                    local targets=Map.chapter_candidates(local_rows,local_index,remote)
+                    if #targets==0 or #targets>3 then
+                        diagnostics.unavailable=diagnostics.unavailable+1
+                    else
+                        for _,target in ipairs(targets) do
+                            diagnostics.chapters=diagnostics.chapters+1
+                            local fetched,body,kind=pcall(reader.eink_comment_source,reader,book.bookId,target.chapterUid)
+                            local prose=fetched and (kind=="html" and require("miuread.eink_progress_source").plain_text(body) or body)
+                            if not prose or prose=="" then
+                                diagnostics.unavailable=diagnostics.unavailable+1
+                            elseif Map.prove_chapter_samples(samples,prose) then
+                                verified[#verified+1]={book=book,rows=catalog,uid=target.chapterUid,upload_uid=scope.chapter_uid}
+                            end
+                        end
+                    end
+                end
+            end
+            diagnostics.verified=#verified
+        end
         local credentials,changed=store:snapshot()
-        return {request_ok=ok,data=ok and result or nil,error=not ok and tostring(result) or nil,
+        return {request_ok=request_ok,candidates=candidates,verified=verified,diagnostics=diagnostics,
+            error=not request_ok and tostring(result) or nil,
             auth=credentials,auth_changed=changed}
     end,function(reply)
-        if self:_comment_binding_key()~=key then return end
+        if self:_comment_binding_key()~=key or (quiet and not self:_thoughts_enabled()) then return end
         local result=reply and reply.ok==true and reply.value or nil
         if result and result.auth_changed==true then
             self:_apply_interactive_auth{auth=result.auth,changed=true}
         end
         if not result or not result.request_ok then
-            self:info("搜索失败："..tostring(result and result.error or (reply and reply.error) or "未知错误"));return
+            if not quiet then self:info("搜索失败："..tostring(result and result.error or (reply and reply.error) or "未知错误")) end
+            return
         end
-        local items={}
+        if result.own_marks then
+            if not quiet and self:_public_comment_scope().chapter_uid==scope.chapter_uid then
+                self:_start_comment_range(upload,{{chapterUid=scope.chapter_uid,title=scope.chapter_title}},1,1,true)
+            end
+            return
+        end
+        local items,seen={},{}
+        local diag=result.diagnostics or {}
+        if upload then
+            logger.info("[MiuRead][UploadComments] store association",
+                "candidates=",diag.candidates,"editions=",diag.editions,"samples=",diag.samples,
+                "chapters=",diag.chapters,"unavailable=",diag.unavailable,"verified=",diag.verified,
+                "returned=",diag.returned,"excluded=",diag.excluded,"invalid=",diag.invalid,
+                "scopes=",table.concat(diag.scopes,","))
+        end
         local function append(raw)
-            local book=normalize(raw)
+            local book=raw
             local id=tostring(book.bookId or "")
-            if id~="" and (not upload or id:match("^%d+$")) then
+            if id~="" and not seen[id] then
+                seen[id]=true
+                local edition=book.format=="txt" and "网文" or (book.format=="epub" and "电子书" or "")
+                local metadata={}
+                for _,value in ipairs({book.author or "",book.publisher or "",edition}) do
+                    if value~="" then metadata[#metadata+1]=value end
+                end
                 items[#items+1]={label=tostring(book.title or book.bookId),
-                    value=tostring(book.author or ""),icon="current-book",callback=function()
-                        self:_local_bind_remote(book)
+                    value=table.concat(metadata," · "),icon="current-book",callback=function()
+                        self:_local_bind_remote(book,after_binding)
                     end}
             end
         end
-        for _,row in ipairs(result.data.results or result.data.books or {}) do
-            if type(row.books)=="table" then
-                for _,book in ipairs(row.books) do append(book) end
-            else append(row) end
+        for _,book in ipairs(result.candidates or {}) do append(book) end
+        if after_binding and upload then
+            local verified=result.verified or {}
+            if #verified==1 and diag.unavailable==0
+                and self:_public_comment_scope().chapter_uid==verified[1].upload_uid then
+                self:_local_bind_remote(verified[1].book,after_binding,verified[1],quiet); return
+            end
         end
-        if #items==0 then self:info("未搜索到对应书籍，可使用手动 bookId") return end
-        ReaderListDialog.show{title="关联微信读书书籍",subtitle="选择正确的书籍版本",
+        if quiet then return end
+        if #items==0 then
+            self:info(diag.search_errors>0 and "部分书城搜索未成功，请稍后重试"
+                or "微信读书书城未找到对应版本")
+            return
+        end
+        ReaderListDialog.show{title="关联微信读书书籍",
+            subtitle=upload and "未能根据正文确认书城版，请选择对应版本" or "选择正确的书籍版本",
             items=items,page_size=8,on_back=function() self:_show_reader_comment_center() end}
-    end,{status_title="本地 EPUB",status_text="正在搜索微信读书书目…",timeout=40})
+    end,{status_title="关联书城版",status_text="正在查找书城版和对应章节…",timeout=65,silent=quiet})
 end
-function Plugin:_local_book_search_dialog(manual)
+
+function Plugin:_schedule_upload_comment_association(scope,linked)
+    local key,book=self:_comment_binding_key()
+    if not (key and book and self:logged_in() and self:_network_radio_hint()~=false) then return end
+    local uid=scope.chapter_uid
+    local attempt_key=linked and key..":"..uid or key
+    local last=self._upload_comment_attempt
+    if self._upload_comment_association_task or (last and last.key==attempt_key and os.time()-last.at<300) then return end
+    local document=self.ui.document
+    self._upload_comment_association_task=true
+    UIManager:scheduleIn(3,function()
+        self._upload_comment_association_task=nil
+        if not (self.ui and self.ui.document==document and self:_thoughts_enabled())
+            or reader_close_active() or self._miuread_suspended or HOME_SESSION.suspended
+            or self:_comment_binding_key()~=key or self:_public_comment_scope().chapter_uid~=uid
+            or not self:_reader_background_idle() or not self.interactive_network_async
+            or self.interactive_network_async:busy() then return end
+        if self:_linked_comment_target(scope) then return end
+        local started=self:_local_book_search(book.title,function() end,true)
+        if started then self._upload_comment_attempt={key=attempt_key,at=os.time()} end
+    end)
+end
+function Plugin:_local_book_search_dialog()
     local _,upload=self:_comment_binding_key()
     local dialog
     dialog=InputDialog:new{
-        title=manual and "输入微信读书 bookId" or "搜索微信读书书籍",
-        input=not manual and upload and tostring(upload.title or "") or "",buttons={{
+        title="搜索微信读书书籍",
+        input=upload and tostring(upload.title or "") or "",buttons={{
             {text="取消",id="close",callback=function() UIManager:close(dialog) end},
             {text="确认",is_enter_default=true,callback=function()
                 local value=U.trim(dialog:getInputText())
                 UIManager:close(dialog)
                 if value=="" then return end
-                if manual then
-                    self:_local_bind_remote({bookId=value,title=value})
-                else self:_local_book_search(value) end
+                self:_local_book_search(value)
             end},
         }},
     }
@@ -16851,23 +17086,37 @@ function Plugin:_local_chapter_map_menu()
         items=items,page_size=10,on_back=function() self:_show_reader_comment_center() end}
 end
 function Plugin:_local_comment_fetch_current(back_callback)
-    local targets=self:_local_comment_targets()
-    if #targets==0 and self:_local_comment_path() then
+    local targets,rows,index=self:_local_comment_targets()
+    local path,upload=self:_comment_binding_key()
+    if #targets==0 and path and index then
         local Map=require("miuread.local_chapter_map")
-        local path=self:_local_comment_path()
         local entry=self:_local_comment_entry()
-        local rows=Map.snapshot(self.ui)
-        local index=Map.current_index(self.ui)
-        local match=index and Map.vote_for_current(self.ui,rows,index,entry and entry.books,
-            function(book_id,uid) return self.comment_sync:load(book_id,uid) end)
-        if match then
-            self:_local_binding():assign(path,index,match.bookId,match.chapterUid,false)
+        local quote_finder
+        if upload then
+            local scope=self:_public_comment_scope()
+            local bounds=self:_comment_binding_bounds(scope,rows,index)
+            local document=self.ui and self.ui.document
+            if bounds and document then
+                quote_finder=function(quote) return require("miuread.comment_locator").find(document,quote,bounds) end
+            end
+        end
+        local match=entry and (not upload or quote_finder) and Map.vote_for_current(self.ui,rows,index,entry.books,
+            function(book_id,uid) return self.comment_sync:load(book_id,uid) end,quote_finder)
+        if match and self:_local_binding():assign(path,rows[index].key or index,match.bookId,match.chapterUid,false) then
             self:_refresh_current_comment_overlay(true)
             targets=self:_local_comment_targets()
         end
     end
     if #targets==0 then
-        self:info("本章无法自动匹配。可先按关联书籍的章节范围获取评论，再使用章节匹配管理。")
+        if upload and not self:_local_comment_enabled() then
+            local title=U.trim(upload.title or "")
+            if title~="" and self:is_online() then
+                return self:_local_book_search(title,function() self:_local_comment_fetch_current(back_callback) end)
+            end
+            self:info("联网后可搜索并关联对应的微信读书书城版。")
+        else
+            self:info("本章未找到对应章节。可以先获取关联书籍的评论，再按原文匹配，或手动选章。")
+        end
         return false
     end
     local function fetch(target)
@@ -17207,7 +17456,8 @@ function Plugin:_show_reader_comment_center(back_callback)
             local content_rows={
                 {icon="download",label="获取公开评论",value=self._comment_range_task and "任务进行中" or "本章 / 指定范围 / 整本",
                     enabled=scope.book_id~="" or local_bound,arrow=true,callback=function()
-                        if use_binding then self:_local_comment_fetch_menu(reopen)
+                        if upload and not local_bound then self:_local_comment_fetch_current(reopen)
+                        elseif use_binding then self:_local_comment_fetch_menu(reopen)
                         else self:_comment_fetch_mode_menu(reopen) end
                     end},
                 {icon="comment",label="查看本章评论",value=upload and local_bound and
@@ -17227,13 +17477,11 @@ function Plugin:_show_reader_comment_center(back_callback)
                 local linked_edition=upload and local_bound and select(2,next(self:_local_comment_entry().books))
                 table.insert(content_rows,1,{icon="current-book",label=upload and "关联书城版" or "关联微信读书书籍",
                     value=linked_edition and linked_edition.title or (local_bound and "添加书籍" or "尚未关联"),arrow=true,
-                    callback=function() self:_local_book_search_dialog(false) end})
+                    callback=function() self:_local_book_search_dialog() end})
                 content_rows[#content_rows+1]={icon="toc",label="章节匹配管理",arrow=true,
                     enabled=local_bound,callback=function() self:_local_chapter_map_menu() end}
                 content_rows[#content_rows+1]={icon="settings",label="管理已关联书籍",arrow=true,
                     enabled=local_bound,callback=function() self:_local_books_menu(reopen) end}
-                content_rows[#content_rows+1]={icon="link",label="手动输入 bookId",arrow=true,
-                    callback=function() self:_local_book_search_dialog(true) end}
             end
             content_rows[#content_rows+1]={icon="bookmark",label="我的评论收藏",
                 value=tostring(total).." 条",arrow=true,callback=function()
@@ -17588,7 +17836,7 @@ local function annotation_doc_text(doc, first_xp, last_xp)
     return tostring(text or "")
 end
 
-function Plugin:_reader_annotation_selection_context(item,kind)
+function Plugin:_reader_annotation_selection_context(item,kind,bounds)
     if type(item)~="table" or (kind~="highlight" and kind~="thought") then
         return "", "", ""
     end
@@ -17607,9 +17855,7 @@ function Plugin:_reader_annotation_selection_context(item,kind)
     local before,after="",""
     if not (doc and pos0 and pos1) then return selected,before,after end
 
-    -- Context is captured only for a manual sync. It is intentionally bounded:
-    -- enough to distinguish repeated quotes without doing heavy work while the
-    -- user is creating the annotation.
+    -- Capture bounded context while the selected document is still open.
     local before_xp=pos0
     if type(doc.getPrevVisibleWordStart)=="function" then
         for _=1,12 do
@@ -17624,6 +17870,14 @@ function Plugin:_reader_annotation_selection_context(item,kind)
             before_xp=next_xp
         end
     end
+    local function within(xp,edge,is_start)
+        if not edge or type(doc.compareXPointers)~="function" then return xp end
+        local ok,order=pcall(doc.compareXPointers,doc,xp,edge)
+        if not ok or type(order)~="number" then return edge end
+        if (is_start and order==1) or (not is_start and order==-1) then return edge end
+        return xp
+    end
+    if bounds then before_xp=within(before_xp,bounds.start,true) end
     local raw_before=annotation_doc_text(doc,before_xp,pos0)
     local before_len=U.utf8_len(raw_before)
     if before_len>0 then before=U.utf8_sub(raw_before,math.max(1,before_len-63),before_len) end
@@ -17642,6 +17896,7 @@ function Plugin:_reader_annotation_selection_context(item,kind)
             after_xp=next_xp
         end
     end
+    if bounds then after_xp=within(after_xp,bounds.ending,false) end
     local raw_after=annotation_doc_text(doc,pos1,after_xp)
     if raw_after~="" then after=U.utf8_sub(raw_after,1,64) end
     return selected,before,after
@@ -17867,6 +18122,49 @@ function Plugin:_install_book_excerpt_highlight_action()
     return true
 end
 
+function Plugin:_install_annotation_selection_actions()
+    local highlight=self.ui and self.ui.highlight
+    if not (highlight and type(highlight.addToHighlightDialog)=="function"
+        and type(highlight.saveHighlight)=="function" and type(highlight.editNote)=="function") then return end
+    if highlight._miuread_annotation_actions then return end
+    highlight._miuread_annotation_actions=true
+    local function place(reader,drawer,thought)
+        if not reader.selected_text and reader.hold_pos then reader:highlightFromHoldPos() end
+        local selected=reader.selected_text
+        if not (selected and selected.pos0 and selected.pos1) then return end
+        selected.drawer=drawer
+        local index=reader:saveHighlight()
+        local item=index and self.ui.annotation.annotations[index]
+        if not item then return end
+        item.miu_annotation_anchor=thought and "direct" or "independent"
+        reader:onClose()
+        if thought then
+            self.ui.bookmark:setBookmarkNote(index,true,nil,function()
+                if U.trim(tostring(item.note or ""))=="" then
+                    self:_reader_delete_annotation_item(item)
+                else
+                    self:_reader_annotation_changed("annotation_add_note")
+                end
+            end)
+        else
+            self:_reader_annotation_changed("annotation_add_mark")
+        end
+    end
+    for _,entry in ipairs({
+        {"02_highlight","高亮","lighten",false},
+        {"02_miuread_underline","划线","underscore",false},
+        {"04_add_note","写想法","underscore",true},
+    }) do
+        local key,label,drawer,thought=unpack(entry)
+        highlight:addToHighlightDialog(key,function(reader,index)
+            if index then return {show_in_highlight_dialog_func=function() return false end} end
+            return {text=label,enabled=reader.hold_pos~=nil,callback=function()
+                place(reader,drawer,thought)
+            end}
+        end)
+    end
+end
+
 function Plugin:_install_eink_dictionary_action()
     local highlight=self.ui and self.ui.highlight
     if not (highlight and type(highlight.addToHighlightDialog)=="function") then return end
@@ -17934,8 +18232,27 @@ function Plugin:_reader_edit_annotation_note(item,is_new,refresh_callback)
         completed=true
         self:_reader_annotation_changed(is_new and "annotation_add_note" or "annotation_edit_note",refresh_callback)
     end
-    local ok,err=pcall(bookmark.setBookmarkNote,bookmark,index,false,nil,after_edit)
+    local provisional=false
+    if is_new and self.ui.rolling and self.ui.annotation and type(self.ui.annotation.addItem)=="function" then
+        local copy=U.copy(item)
+        copy.id,copy.uuid,copy.annotation_id,copy.annotationId=nil,nil,nil,nil
+        copy.note,copy.datetime,copy.datetime_updated=nil,nil,nil
+        copy.drawer,copy.miu_annotation_anchor="underscore","direct"
+        copy.miu_cloud_annotation=nil
+        index=self.ui.annotation:addItem(copy)
+        item,provisional=copy,true
+    elseif is_new then
+        item.miu_annotation_anchor="existing"
+    end
+    local ok,err=pcall(bookmark.setBookmarkNote,bookmark,index,provisional,nil,function()
+        if provisional and U.trim(tostring(item.note or ""))=="" then
+            self:_reader_delete_annotation_item(item,refresh_callback)
+        else
+            after_edit()
+        end
+    end)
     if not ok then
+        if provisional then self:_reader_delete_annotation_item(item) end
         self:info("无法打开想法编辑：\n"..U.first_line(err,120))
         if refresh_callback then UIManager:scheduleIn(.05,refresh_callback) end
         return false
@@ -17944,6 +18261,9 @@ function Plugin:_reader_edit_annotation_note(item,is_new,refresh_callback)
 end
 
 function Plugin:_reader_delete_annotation_note(item,refresh_callback)
+    if item and item.miu_annotation_anchor~="existing" and item.miu_annotation_anchor~="independent" then
+        return self:_reader_delete_annotation_item(item,refresh_callback)
+    end
     local bookmark=self.ui and self.ui.bookmark or nil
     if not (bookmark and self:_reader_annotation_index(item,true)
         and type(bookmark.deleteItemNote)=="function") then
@@ -17958,6 +18278,10 @@ function Plugin:_reader_delete_annotation_note(item,refresh_callback)
         return false
     end
     return self:_reader_annotation_changed("annotation_delete_note",refresh_callback)
+end
+
+function Plugin:_reader_annotation_presentation(item)
+    return LocalAnnotationDatabase.presentation_kind(item)
 end
 
 function Plugin:_reader_delete_annotation_item(item,refresh_callback)
@@ -18011,7 +18335,8 @@ function Plugin:_show_reader_annotation_actions(item,kind,anchor,refresh_callbac
         if refresh_callback then refresh_callback() end
     end
     local actions={}
-    if kind=="highlight" then
+    if kind=="highlight" or kind=="underline" then
+        local mark=kind=="underline" and "划线" or "高亮"
         actions[#actions+1]={icon="thought",label="添加想法",detail="保留当前划线并写下想法",callback=function()
             self:_reader_edit_annotation_note(item,true,refresh_callback)
         end}
@@ -18019,8 +18344,8 @@ function Plugin:_show_reader_annotation_actions(item,kind,anchor,refresh_callbac
             local selected=self:_reader_annotation_selection_context(item,"highlight")
             self:_show_book_excerpt(selected)
         end}
-        actions[#actions+1]={icon="!",label="删除划线",detail="从本书移除这条划线",danger=true,callback=function()
-            self:_reader_confirm_annotation_action("删除这条划线？","删除划线",function()
+        actions[#actions+1]={icon="!",label="删除"..mark,detail="从本书移除这条"..mark,danger=true,callback=function()
+            self:_reader_confirm_annotation_action("删除这条"..mark.."？","删除"..mark,function()
                 self:_reader_delete_annotation_item(item,refresh_callback)
             end,refresh_callback)
         end}
@@ -18035,8 +18360,8 @@ function Plugin:_show_reader_annotation_actions(item,kind,anchor,refresh_callbac
             local selected=self:_reader_annotation_selection_context(item,"thought")
             self:_show_book_excerpt(selected)
         end}
-        actions[#actions+1]={icon="×",label="删除想法",detail="只删除想法，保留原划线",danger=true,callback=function()
-            self:_reader_confirm_annotation_action("删除这条想法？\n\n原划线会继续保留。","删除想法",function()
+        actions[#actions+1]={icon="×",label="删除想法",danger=true,callback=function()
+            self:_reader_confirm_annotation_action("删除这条想法？","删除想法",function()
                 self:_reader_delete_annotation_note(item,refresh_callback)
             end,refresh_callback)
         end}
@@ -18055,7 +18380,7 @@ function Plugin:_show_reader_annotation_actions(item,kind,anchor,refresh_callbac
     actions[#actions+1]={icon="×",label="取消",detail="返回批注列表",callback=refresh}
     ActionSheet.show{
         anchor=anchor,preferred_direction="above",width_ratio=.66,
-        title=kind=="thought" and "管理想法" or (kind=="highlight" and "管理划线" or "管理书签"),
+        title=kind=="thought" and "管理想法" or (kind=="underline" and "管理划线" or (kind=="highlight" and "管理高亮" or "管理书签")),
         subtitle=U.utf8_truncate(excerpt,80,"…"),actions=actions,
     }
     return true
@@ -18066,7 +18391,8 @@ function Plugin:_reader_record_inline_actions(item,kind,back_callback)
         self:_show_reader_records(kind,back_callback)
     end
     local actions={{label="跳转正文",close=true,callback=function() self:_reader_goto_annotation(item) end}}
-    if kind=="highlight" then
+    if kind=="highlight" or kind=="underline" then
+        local mark=kind=="underline" and "划线" or "高亮"
         actions[#actions+1]={label="添加想法",callback=function()
             self:_reader_edit_annotation_note(item,true,refresh_records)
         end}
@@ -18074,8 +18400,8 @@ function Plugin:_reader_record_inline_actions(item,kind,back_callback)
             local selected=self:_reader_annotation_selection_context(item,"highlight")
             self:_show_book_excerpt(selected)
         end}
-        actions[#actions+1]={label="删除划线",danger=true,close=true,callback=function()
-            self:_reader_confirm_annotation_action("删除这条划线？","删除划线",function()
+        actions[#actions+1]={label="删除"..mark,danger=true,close=true,callback=function()
+            self:_reader_confirm_annotation_action("删除这条"..mark.."？","删除"..mark,function()
                 self:_reader_delete_annotation_item(item,refresh_records)
             end,refresh_records)
         end}
@@ -18087,7 +18413,7 @@ function Plugin:_reader_record_inline_actions(item,kind,back_callback)
             self:_show_reader_annotation_actions(item,"thought",nil,refresh_records)
         end}
         actions[#actions+1]={label="删除想法",danger=true,close=true,callback=function()
-            self:_reader_confirm_annotation_action("删除这条想法？\n\n原划线会继续保留。","删除想法",function()
+            self:_reader_confirm_annotation_action("删除这条想法？","删除想法",function()
                 self:_reader_delete_annotation_note(item,refresh_records)
             end,refresh_records)
         end}
@@ -18106,7 +18432,7 @@ function Plugin:_reader_record_rows(kind,back_callback)
         or (self.ui and self.ui.bookmark and self.ui.bookmark.bookmarks) or {}
     local rows={}
     for _,item in ipairs(type(annotations)=="table" and annotations or {}) do
-        if self:_reader_annotation_type(item)==kind then
+        if self:_reader_annotation_presentation(item)==kind then
             local page=self:_reader_annotation_page(item)
             local excerpt=self:_reader_annotation_excerpt(item,kind)
             local target=item
@@ -18124,9 +18450,9 @@ end
 function Plugin:_reader_annotation_counts()
     local annotations=(self.ui and self.ui.annotation and self.ui.annotation.annotations)
         or (self.ui and self.ui.bookmark and self.ui.bookmark.bookmarks) or {}
-    local counts={bookmark=0,highlight=0,thought=0,total=0}
+    local counts={bookmark=0,underline=0,highlight=0,thought=0,total=0}
     for _,item in ipairs(type(annotations)=="table" and annotations or {}) do
-        local kind=self:_reader_annotation_type(item)
+        local kind=self:_reader_annotation_presentation(item)
         if counts[kind]~=nil then
             counts[kind]=counts[kind]+1
             counts.total=counts.total+1
@@ -18138,8 +18464,8 @@ end
 function Plugin:_reader_annotation_summary_label()
     local counts=self:_reader_annotation_counts()
     if (counts.total or 0)<=0 then return "暂无批注" end
-    return string.format("书签 %d · 划线 %d · 想法 %d",
-        tonumber(counts.bookmark or 0),tonumber(counts.highlight or 0),tonumber(counts.thought or 0))
+    return string.format("书签 %d · 划线 %d · 高亮 %d · 想法 %d",
+        counts.bookmark,counts.underline,counts.highlight,counts.thought)
 end
 
 
@@ -18150,25 +18476,43 @@ function Plugin:_personal_thought_rows(book_id)
     return Personal.combine(local_rows,Personal.load(self.store,book_id)),local_rows
 end
 
-function Plugin:_apply_personal_thought_snapshot(book_id,cloud,checked_at,present_ids)
-    if not (self.ui and self.ui.annotation and type(present_ids)=="table") then return end
+function Plugin:_apply_reader_cloud_annotations(book_id,cloud,checked_at,present_ids,marks,marks_checked_at)
+    if not (self.ui and self.ui.annotation) then return end
     local path=normalized_reader_file(self:_current_document_path())
     local remote,changes={},{}
-    for _,row in ipairs(cloud) do remote[row.review_id]=row end
-    for _,row in ipairs(LocalAnnotationDatabase.thoughts(self.store,book_id) or {}) do
-        if row.present and row.sync_state=="synced" and row.remote_id~=""
-            and checked_at>(tonumber(row.last_attempt_at) or 0)
+    for _,row in ipairs(cloud or {}) do remote[row.review_id]=row end
+    for _,row in ipairs(LocalAnnotationDatabase.linked(self.store,book_id) or {}) do
+        local thought=row.kind=="thought" or row.sync_kind=="thought"
+        local present=thought and present_ids or (not thought and marks)
+        local observed=thought and checked_at or marks_checked_at
+        if present and observed and row.present
+            and (row.sync_state=="synced" or row.sync_state=="local_only")
+            and observed>(tonumber(row.last_attempt_at) or 0)
             and normalized_reader_file(row.source_path)==path then
             local latest=remote[row.remote_id]
-            local update=latest and latest.chapter_uid==row.chapter_uid and latest.range==row.range_key
+            local update=thought and row.sync_state=="synced" and latest
+                and latest.chapter_uid==row.chapter_uid and latest.range==row.range_key
                 and latest.content~="" and latest.content~=row.note
-            local remove=not present_ids[row.remote_id]
+            local remove=not present[row.remote_id]
             if update or remove then
                 local item=self:_annotation_find_reader_item(row)
                 if item and tostring(item.note or "")==row.note then
                     local content=update and latest.content or nil
-                    changes[#changes+1]={item=item,row=row,content=content}
-                    item.note=content
+                    local keep_mark=thought and (item.miu_annotation_anchor=="existing"
+                        or item.miu_annotation_anchor=="independent")
+                    if update or keep_mark then
+                        item.note=content
+                        changes[#changes+1]={item=item,row=row,content=content,keep_mark=keep_mark}
+                    else
+                        local bookmark=self.ui.bookmark
+                        local index=self:_reader_annotation_index(item,true)
+                        if index and bookmark and type(bookmark.removeItem)=="function" then
+                            local ok=pcall(bookmark.removeItem,bookmark,item,index)
+                            if ok and not self:_reader_annotation_index(item,true) then
+                                changes[#changes+1]={item=item,row=row,removed=true}
+                            end
+                        end
+                    end
                 end
             end
         end
@@ -18178,21 +18522,105 @@ function Plugin:_apply_personal_thought_snapshot(book_id,cloud,checked_at,presen
     -- Save the KOReader annotation first. If a crash occurs before the mirror
     -- update, the next snapshot can reconcile it against the already-saved note.
     self._reader_checkpoint_dirty=true
-    if not self:_flush_reader_checkpoint("phone_thought_change",true) then
-        for _,change in ipairs(changes) do change.item.note=change.row.note end
+    if not self:_flush_reader_checkpoint("cloud_annotation_change",true) then
+        for _,change in ipairs(changes) do
+            if change.removed then
+                self.ui.annotation:addItem(change.item)
+                if change.item.drawer and self.ui.highlight then
+                    self.ui.highlight:writePdfAnnotation("save",change.item)
+                end
+            else
+                change.item.note=change.row.note
+            end
+        end
         return
     end
     local deleted={}
     for _,change in ipairs(changes) do
-        if LocalAnnotationDatabase.apply_phone_thought(self.store,book_id,change.row,change.content)
-            and change.content==nil then
+        if LocalAnnotationDatabase.apply_cloud_change(self.store,book_id,change.row,change.content)
+            and change.content==nil and change.keep_mark then
             deleted[#deleted+1]=LocalAnnotationDatabase.annotation_id(book_id,change.item)
         end
     end
-    if #deleted>0 and self:_capture_local_annotation_snapshot("phone_thought_change") then
+    if self:_capture_local_annotation_snapshot("cloud_annotation_change") then
         for _,id in ipairs(deleted) do LocalAnnotationDatabase.hold_local(self.store,book_id,id) end
     end
     UIManager:setDirty(self.ui,"ui")
+end
+
+function Plugin:_accept_cloud_annotation_snapshot(book_id,snapshot)
+    if self:_annotation_current_book_id()~=book_id or not self:_reader_session_is_weread() then return end
+    local review=snapshot.thoughts
+    if review then
+        local Personal=require("miuread.personal_thoughts")
+        if not Personal.save(self.store,book_id,review.rows,review.checked_at,review.present_ids) then review=nil end
+    end
+    self:_apply_reader_cloud_annotations(book_id,review and review.rows,review and review.checked_at,
+        review and review.present_ids,snapshot.marks,snapshot.checked_at)
+    if snapshot.marks then
+        self._reader_cloud_marks={book_id=book_id,document=self.ui.document,rows=snapshot.marks}
+    end
+    self:_schedule_personal_thought_overlay(true)
+    if self._personal_thought_list then ReaderListDialog.refresh(self._personal_thought_list) end
+    self._cloud_annotation_read={book_id=book_id,path=self:_current_document_path(),checked_at=os.time()}
+end
+
+function Plugin:_project_reader_cloud_marks(book_id,uid,record)
+    local snapshot=self._reader_cloud_marks
+    if not (snapshot and snapshot.book_id==book_id and snapshot.document==self.ui.document
+        and self.ui.rolling and self.ui.annotation) then return end
+    local locator=require("miuread.comment_locator")
+    if not locator.uses_eink_ranges(self.ui.document.file,record) then return end
+    local path=normalized_reader_file(self:_current_document_path())
+    local version=tonumber(record.progress_source_book_version)
+    if not version or version<=0 then return end
+    local linked,ranges,candidates={},{},{}
+    for _,row in ipairs(LocalAnnotationDatabase.linked(self.store,book_id) or {}) do
+        local own_path=normalized_reader_file(row.source_path)==path
+        if row.kind~="thought" and ((own_path and row.present) or row.sync_state=="delete_pending"
+            or row.sync_state=="delete_unknown" or row.sync_state=="cloud_removed") then
+            linked[row.remote_id]=true
+        end
+    end
+    local annotations=self.ui.annotation.annotations
+    for _,item in ipairs(annotations) do
+        if item.miu_cloud_annotation then linked[item.miu_cloud_annotation.id]=true end
+    end
+    for id,row in pairs(snapshot.rows) do
+        local drawer=AnnotationSync.bookmark_drawer(row)
+        if drawer and not linked[id] and row.chapter_uid==uid and row.range~=""
+            and (not row.book_version or row.book_version==version) then
+            ranges[#ranges+1]=row.range
+            candidates[#candidates+1]={id=id,range=row.range,drawer=drawer}
+        end
+    end
+    if #candidates==0 then return end
+    local projected=locator.eink_positions(self.store,self.ui,book_id,uid,record,ranges)
+    local changed=false
+    for _,candidate in ipairs(candidates) do
+        local position=projected[candidate.range]
+        if position then
+            local exists=false
+            for _,item in ipairs(annotations) do
+                if item.pos0==position.pos0 and item.pos1==position.pos1 and item.drawer==candidate.drawer
+                    and not item.note then exists=true; break end
+            end
+            if not exists then
+                local item={annotationId="miu-cloud:"..tostring(path or "")..":"..candidate.id,
+                    page=position.pos0,pos0=position.pos0,pos1=position.pos1,
+                    text=position.quote,drawer=candidate.drawer,miu_annotation_anchor="independent",
+                    miu_cloud_annotation={id=candidate.id,book_id=book_id,
+                        chapter_uid=uid,range=candidate.range,book_version=version}}
+                self.ui.annotation:addItem(item)
+                changed=true
+            end
+        end
+    end
+    if changed then
+        self:_reader_annotation_changed("cloud_mark_projection")
+        UIManager:setDirty(self.ui,"ui")
+        if self._personal_thought_list then ReaderListDialog.refresh(self._personal_thought_list) end
+    end
 end
 
 function Plugin:_accept_personal_thought_snapshot(book_id,snapshot)
@@ -18200,7 +18628,7 @@ function Plugin:_accept_personal_thought_snapshot(book_id,snapshot)
     if not Personal.save(self.store,book_id,snapshot.rows,snapshot.checked_at,snapshot.present_ids) then return false end
     if self.ui and self.ui.document and self:_reader_session_is_weread()
         and self:_annotation_current_book_id()==book_id then
-        self:_apply_personal_thought_snapshot(book_id,snapshot.rows,snapshot.checked_at,snapshot.present_ids)
+        self:_apply_reader_cloud_annotations(book_id,snapshot.rows,snapshot.checked_at,snapshot.present_ids)
         self:_schedule_personal_thought_overlay(true)
         if self._personal_thought_list then ReaderListDialog.refresh(self._personal_thought_list) end
     end
@@ -18211,19 +18639,19 @@ function Plugin:_refresh_personal_thoughts(book_id,force)
     book_id=tostring(book_id or "")
     local worker=self.annotation_async
     if book_id=="" or not (worker and not worker:busy() and self:logged_in() and self:is_online()) then return false end
-    local Personal=require("miuread.personal_thoughts")
-    local cached=Personal.load(self.store,book_id)
-    if not force and cached and os.time()-cached.checked_at<45 then return false end
+    local cached=self._cloud_annotation_read
+    if not force and cached and cached.book_id==book_id and cached.path==self:_current_document_path()
+        and os.time()-cached.checked_at<45 then return false end
     local session=tostring(self.store:auth().login_session_id or "")
     local account=DownloadDatabase.account_key(self.store)
     local service=self.annotation_sync
     return worker:run("personal-thought-pull",function()
-        return AnnotationSync.cloud_thought_snapshot(service.api,book_id)
+        return AnnotationSync.cloud_annotation_snapshot(service.api,book_id)
     end,function(reply)
         if not (reply and reply.ok and type(reply.value)=="table")
             or session~=tostring(self.store:auth().login_session_id or "")
             or account~=DownloadDatabase.account_key(self.store) then return end
-        self:_accept_personal_thought_snapshot(book_id,reply.value)
+        self:_accept_cloud_annotation_snapshot(book_id,reply.value)
     end,25)
 end
 
@@ -18389,7 +18817,7 @@ function Plugin:_show_personal_thought(book_id,note,on_return)
         dialog:onShowKeyboard()
     end
     local function remove()
-        self:_reader_confirm_annotation_action("删除这条想法？\n\n原划线会继续保留。","删除想法",function()
+        self:_reader_confirm_annotation_action("删除这条想法？","删除想法",function()
             if ready then self:_personal_cloud_change(book_id,ready,"delete",nil,on_return)
             elseif item then self:_reader_delete_annotation_note(item,on_return)
             elseif note.source then self:_annotation_open_result(note.source,nil,true,on_return) end
@@ -18494,11 +18922,11 @@ function Plugin:_show_reader_annotation_panel(back_callback)
 end
 
 function Plugin:_show_reader_records(initial_kind,back_callback)
-    local labels={bookmark="书签",highlight="划线",thought="我的想法"}
+    local labels={bookmark="书签",underline="划线",highlight="高亮",thought="我的想法"}
     local book_id=self:_reader_session_is_weread() and self:_annotation_current_book_id() or ""
     self._reader_annotation_kind=labels[initial_kind] and initial_kind or "thought"
     self._personal_thought_list=ReaderListDialog.show{
-        title="批注",
+        title="阅读标记",
         initial_category=self._reader_annotation_kind,
         on_category=function(key) self._reader_annotation_kind=key end,
         actions={
@@ -18511,7 +18939,8 @@ function Plugin:_show_reader_records(initial_kind,back_callback)
         categories=function()
             return {
                 {key="bookmark",label="书签",items=self:_reader_record_rows("bookmark",back_callback),empty_text="当前书籍还没有书签"},
-                {key="highlight",label="划线",items=self:_reader_record_rows("highlight",back_callback),empty_text="当前书籍还没有划线"},
+                {key="underline",label="划线",items=self:_reader_record_rows("underline",back_callback),empty_text="当前书籍还没有划线"},
+                {key="highlight",label="高亮",items=self:_reader_record_rows("highlight",back_callback),empty_text="当前书籍还没有高亮"},
                 {key="thought",label=labels.thought,items=function()
                     return book_id~="" and self:_reader_personal_thought_rows(book_id,back_callback)
                         or self:_reader_record_rows("thought",back_callback)
@@ -19748,7 +20177,7 @@ function Plugin:_reader_control_categories()
         {icon="toc",label="目录",value="",callback=function() self:_show_reader_toc(back_to("reading")) end},
         {icon="progress",label="阅读进度",value=(self:_reader_progress_percent() and (tostring(math.floor(self:_reader_progress_percent()+.5)).."%") or ""),callback=function() self:_show_reader_progress_control(back_to("reading")) end},
         {icon="search",label="书内搜索",value="搜索当前书籍",callback=function() self:_reader_show_search(back_to("reading")) end},
-        {icon="highlight",label="批注",value=self:_reader_annotation_summary_label(),callback=function() self:_show_reader_annotation_panel(back_to("reading")) end},
+        {icon="reading-marks",label="阅读标记",value=self:_reader_annotation_summary_label(),callback=function() self:_show_reader_annotation_panel(back_to("reading")) end},
     }
     if self:_reader_session_is_weread() or self:_local_comment_path() then
         local next_context=self:_reader_session_is_weread() and self:_chapter_prefetch_context() or nil
@@ -19762,7 +20191,7 @@ function Plugin:_reader_control_categories()
         end
         reading_items[#reading_items+1]={icon="comment",label="评论",value=self:_thoughts_enabled_label(),value_bold=true,callback=function() self:_show_reader_comment_center(back_to("reading")) end}
         if self:_reader_translation_candidate() then
-            reading_items[#reading_items+1]={icon="swap",label="外文翻译",value=self:_reader_translation_label(),
+            reading_items[#reading_items+1]={icon="bilingual",label="外文翻译",value=self:_reader_translation_label(),
                 callback=function() self:_show_reader_translation_panel(back_to("reading")) end}
         end
     end
@@ -19813,7 +20242,7 @@ function Plugin:_reader_quick_definitions()
         end,hold_callback=function()
             self:_show_reader_comment_center(function() self:show_reader_quick_panel() end)
         end},
-        annotations={key="annotations",icon="highlight",label="批注",callback=function() self:_show_reader_annotation_panel(function() self:show_reader_quick_panel() end) end},
+        annotations={key="annotations",icon="reading-marks",label="阅读标记",callback=function() self:_show_reader_annotation_panel(function() self:show_reader_quick_panel() end) end},
         edge_guard={key="edge_guard",icon=edge_enabled and "edge-guard" or "edge-guard-off",label="防误触",active=edge_enabled,callback=function()
             self:_show_reader_edge_guard_panel(function() self:show_reader_quick_panel() end)
         end},
@@ -19889,11 +20318,11 @@ function Plugin:_reader_quick_panel_options()
     }
 
     if self:_reader_translation_candidate() then
-        actions[#actions+1]={key="chinese",icon="swap",label="简繁",
+        actions[#actions+1]={key="chinese",icon="chinese-script",label="简繁",
             active=self:_reader_chinese_simplified()==true and require("miuread.translation").has_chinese_pair(
                 self:_reader_translation_profile(),self:_reader_translation_current_uid()),
             callback=function() self:_toggle_reader_chinese() end}
-        local action={key="translation",icon="swap",label="双语",
+        local action={key="translation",icon="bilingual",label="双语",
             active=self:_reader_bilingual_active(),
             callback=function() self:_reader_quick_bilingual() end,
             hold_callback=function()
@@ -19903,17 +20332,17 @@ function Plugin:_reader_quick_panel_options()
     else
         local local_path=self:_reader_offline_chinese_path()
         if local_path then
-            actions[#actions+1]={key="chinese",icon="swap",label="简繁",
+            actions[#actions+1]={key="chinese",icon="chinese-script",label="简繁",
                 active=require("miuread.offline_chinese").view(local_path)~=nil,
                 callback=function() self:_toggle_reader_offline_chinese() end,
                 hold_callback=function() self:_toggle_reader_offline_chinese(true) end}
         end
         if self:_reader_is_reflowable() then
             if self:_reader_session_is_weread() and Device.model=="KindleVoyage" then
-                actions[#actions+1]={key="chinese",icon="swap",label="简繁",
+                actions[#actions+1]={key="chinese",icon="chinese-script",label="简繁",
                     callback=function() self:_show_reader_chinese_excerpt() end}
             end
-            actions[#actions+1]={key="translation",icon="swap",label="双语",
+            actions[#actions+1]={key="translation",icon="bilingual",label="双语",
                 callback=function() self:_show_reader_external_translation() end}
         end
     end
@@ -21069,7 +21498,7 @@ end
 function Plugin:_home_prepare_hero_book(book)
     if type(book)~="table" then return nil end
     local hero_path=LocalLibrary.normalize(book.file or "")
-    if hero_path~="" and LocalLibrary.is_resource_path(hero_path) then
+    if hero_path~="" and self:_is_recent_resource(hero_path,book.book_id or book.bookId) then
         logger.warn("[MiuRead][RecentHero] resource entry ignored",hero_path)
         return nil
     end
@@ -25771,6 +26200,11 @@ function Plugin:_open_eink_book_online(book,auth_retried,choose_chapter)
             and (not target or (tonumber(pending.captured_at or pending.coordinate_captured_at or pending.update_time or pending.updated_at) or 0)>
                 (tonumber(target.update_time or target.updated_at) or 0))
         local target_uid=local_resume and local_uid or (target and target.chapter_uid or nil)
+        local recent_uid=tostring(book.resume_chapter_uid or "")
+        if not local_resume and recent_uid~="" and (not target or
+            normalized_home_time(book.read_at)>(tonumber(target.update_time or target.updated_at) or 0)) then
+            target_uid=recent_uid
+        end
         local selected
         for _,chapter in ipairs(rows) do
             if not chapter.structural and (not target_uid or tostring(chapter.chapterUid or chapter.uid)==target_uid) then
@@ -25778,7 +26212,7 @@ function Plugin:_open_eink_book_online(book,auth_retried,choose_chapter)
                 break
             end
         end
-        if (progress_failed and not local_resume) or not selected then
+        if (progress_failed and not local_resume and recent_uid=="") or not selected then
             return self:_chapter_list_menu(book,rows,"选择阅读章节",function(_,chapter) open_chapter(chapter) end)
         end
         return open_chapter(selected,local_resume and pending or nil)
@@ -32622,8 +33056,8 @@ function Plugin:_home_lockscreen_style_label(home)
     home=home or self:_home_preferences()
     local provider=self:_home_lockscreen_provider(home)
     if provider=="inkstain" then return "墨痕壁纸" end
-    if provider=="dashwallpaper" then return "DashWallpaper" end
-    if home.lockscreen_recent==false then return "KOReader 原锁屏" end
+    if provider=="dashwallpaper" then return "看板壁纸" end
+    if home.lockscreen_recent==false then return "跟随 KOReader" end
     local labels={frame="画框",fit="完整",fill="铺满"}
     return "书籍封面 · "..(labels[self:_home_native_lockscreen_style(home)] or "画框")
 end
@@ -32670,36 +33104,47 @@ function Plugin:home_native_lockscreen_style_menu()
             checked_func=function()
                 return self:_home_lockscreen_provider()=="native" and self:_home_native_lockscreen_style()==key
             end,
-            callback=function() self:_activate_native_lockscreen(key) end,
+            keep_menu_open=true,callback=function() self:_activate_native_lockscreen(key) end,
         }
     end
     return items
 end
 
 function Plugin:home_lockscreen_provider_menu()
-    local home=self:_home_preferences()
-    local provider=self:_home_lockscreen_provider(home)
-    local ink=self:_inkstain_status()
-    local dash=self:_dashwallpaper_status()
+    local function select_external(provider,show_sources)
+        local home=self:_home_preferences()
+        if self:_home_lockscreen_provider(home)==provider then
+            if (home.lockscreen_pending_provider or "")~="" then self:_set_lockscreen_pending_provider("") end
+            return
+        end
+        self:_request_lockscreen_provider(provider,show_sources)
+    end
+    local function external_status(provider,status)
+        if not self:_lockscreen_external_supported() then return "设备不支持" end
+        if self:_home_preferences().lockscreen_pending_provider==provider and not status.loaded then return "待重启" end
+        if status.loaded then return "" end
+        return status.installed and "需重启加载" or "未安装"
+    end
     return {
-        {text="KOReader 原生锁屏",post_text="由 KOReader 管理锁屏样式",radio=true,
+        {text="书籍封面",radio=true,keep_menu_open=true,
+            checked_func=function() local h=self:_home_preferences(); return self:_home_lockscreen_provider(h)=="native" and h.lockscreen_recent~=false end,
+            callback=function() self:_activate_native_lockscreen() end},
+        {text="跟随 KOReader",radio=true,keep_menu_open=true,
             checked_func=function() local h=self:_home_preferences(); return self:_home_lockscreen_provider(h)=="native" and h.lockscreen_recent==false end,
-            callback=function() self:_home_use_koreader_lockscreen() end},
-        {
-            text="书籍封面",post_text=self:_home_native_lockscreen_style(home)=="frame" and "画框" or (self:_home_native_lockscreen_style(home)=="fit" and "完整" or "铺满"),
-            radio=true,checked_func=function() local h=self:_home_preferences(); return self:_home_lockscreen_provider(h)=="native" and h.lockscreen_recent~=false end,
-            callback=function() self:_activate_native_lockscreen(self:_home_native_lockscreen_style()) end,
-        },
-        {
-            text="墨痕壁纸",post_text=ink.loaded and "已就绪" or (ink.installed and "已安装 · 需重启加载" or "未安装 · 可直接安装"),
-            radio=true,checked_func=function() return self:_home_lockscreen_provider()=="inkstain" end,
-            callback=function() self:_request_lockscreen_provider("inkstain") end,
-        },
-        {
-            text="DashWallpaper",post_text=dash.loaded and "已就绪" or (dash.installed and "已安装 · 需重启加载" or "未安装 · 可直接安装"),
-            radio=true,checked_func=function() return self:_home_lockscreen_provider()=="dashwallpaper" end,
-            callback=function() self:_request_lockscreen_provider("dashwallpaper") end,
-        },
+            callback=function() self:_activate_native_lockscreen(nil,false) end},
+        {text="墨痕壁纸",radio=true,keep_menu_open=true,
+            post_text_func=function() return external_status("inkstain",self:_inkstain_status()) end,
+            checked_func=function() return self:_home_lockscreen_provider()=="inkstain" end,
+            callback=function() select_external("inkstain") end},
+        {text="DashWallpaper 看板壁纸",radio=true,keep_menu_open=true,
+            post_text_func=function() return external_status("dashwallpaper",self:_dashwallpaper_status()) end,
+            checked_func=function() return self:_home_lockscreen_provider()=="dashwallpaper" end,
+            callback=function()
+                select_external("dashwallpaper",function()
+                    local rows=self:_dashwallpaper_source_menu(false,true)
+                    if not self:_push_miuread_menu("选择看板",rows) then self:list("选择看板",rows) end
+                end)
+            end},
     }
 end
 
@@ -32708,38 +33153,31 @@ function Plugin:home_lockscreen_style_menu()
     return self:home_lockscreen_provider_menu()
 end
 
-function Plugin:_home_use_koreader_lockscreen()
-    local home=self:_home_preferences()
-    if self:_home_lockscreen_provider(home)~="native" then
-        if not self:_request_lockscreen_provider("native") then return false end
-        home=self:_home_preferences()
-    end
-    if home.lockscreen_recent~=false then self:_toggle_home_lockscreen() end
-    self:toast("已使用 KOReader 原生锁屏，请在 KOReader 设置中选择锁屏样式",3)
-    UIManager:scheduleIn(.12,function() self:_show_native_koreader_menu() end)
-    return true
-end
-
 function Plugin:home_lockscreen_settings_menu()
-    local home=self:_home_preferences()
-    local provider=self:_home_lockscreen_provider(home)
-    local rows={
-        {text="锁屏来源",post_text=self:_home_lockscreen_style_label(home),sub_item_table_func=function() return self:home_lockscreen_provider_menu() end},
-    }
-    if provider=="native" then
-        rows[#rows+1]={text="KOReader 原生锁屏",post_text=home.lockscreen_recent==false and "使用中" or "使用 KOReader 自带设置",
-            radio=true,checked_func=function() return self:_home_preferences().lockscreen_recent==false end,
-            callback=function() self:_home_use_koreader_lockscreen() end}
-        rows[#rows+1]={text="主页锁屏显示最近阅读封面",checked_func=function() return self:_home_preferences().lockscreen_recent~=false end,keep_menu_open=true,callback=function() self:_toggle_home_lockscreen() end}
-        rows[#rows+1]={text="书籍封面样式",post_text=({frame="画框",fit="完整",fill="铺满"})[self:_home_native_lockscreen_style(home)] or "画框",enabled_func=function() return self:_home_preferences().lockscreen_recent~=false end,sub_item_table_func=function() return self:home_native_lockscreen_style_menu() end}
-    elseif provider=="inkstain" then
-        rows[#rows+1]={text="墨痕设置",post_text=self:_inkstain_status().loaded and "打开插件设置" or "需重启加载",callback=function() self:_inkstain_open_settings() end}
-        rows[#rows+1]={text="立即刷新壁纸",callback=function() self:_inkstain_refresh() end}
-    elseif provider=="dashwallpaper" then
-        rows[#rows+1]={text="当前壁纸源",post_text=self:_dashwallpaper_source_label(),sub_item_table_func=function() return self:_dashwallpaper_source_menu(false) end}
-        rows[#rows+1]={text="立即更新壁纸",callback=function() self:_dashwallpaper_refresh() end}
-        rows[#rows+1]={text="DashWallpaper 设置",callback=function() self:_dashwallpaper_open_settings() end}
+    local function showing_cover()
+        local home=self:_home_preferences()
+        return self:_home_lockscreen_provider(home)=="native" and home.lockscreen_recent~=false
     end
+    local function following_koreader()
+        local home=self:_home_preferences()
+        return self:_home_lockscreen_provider(home)=="native" and home.lockscreen_recent==false
+    end
+    local function using_inkstain() return self:_home_lockscreen_provider()=="inkstain" end
+    local function using_dash() return self:_home_lockscreen_provider()=="dashwallpaper" end
+
+    local rows=self:home_lockscreen_provider_menu()
+    rows[#rows+1]={text="封面样式",visible_func=showing_cover,
+        post_text_func=function() return ({frame="画框",fit="完整",fill="铺满"})[self:_home_native_lockscreen_style()] end,
+        sub_item_table_func=function() return self:home_native_lockscreen_style_menu() end}
+    rows[#rows+1]={text="打开 KOReader 休眠设置",visible_func=following_koreader,
+        callback=function() self:_show_native_koreader_menu("screensaver") end}
+    rows[#rows+1]={text="墨痕设置",visible_func=using_inkstain,callback=function() self:_inkstain_open_settings() end}
+    rows[#rows+1]={text="刷新壁纸",visible_func=using_inkstain,keep_menu_open=true,callback=function() self:_inkstain_refresh() end}
+    rows[#rows+1]={text="选择看板",visible_func=using_dash,
+        post_text_func=function() return self:_dashwallpaper_source_label() end,
+        sub_item_table_func=function() return self:_dashwallpaper_source_menu(false,true) end}
+    rows[#rows+1]={text="更新壁纸",visible_func=using_dash,keep_menu_open=true,callback=function() self:_dashwallpaper_refresh() end}
+    rows[#rows+1]={text="看板设置",visible_func=using_dash,callback=function() self:_dashwallpaper_open_settings() end}
     return rows
 end
 
@@ -35390,6 +35828,7 @@ function Plugin:_schedule_personal_thought_overlay(force)
         if not context or not context.record then return end
         local groups,by_range,ranges={}, {}, {}
         local record=context.record
+        self:_project_reader_cloud_marks(scope.book_id,scope.chapter_uid,record)
         local version=tonumber(record.progress_source_book_version)
         local Locator=require("miuread.comment_locator")
         local native_epub=Locator.uses_eink_ranges(document.file,record)
@@ -35615,6 +36054,7 @@ function Plugin:_refresh_current_comment_overlay(force)
     end
     local key=scope.book_id..":"..scope.chapter_uid
     local target,linked=self:_linked_comment_target(scope)
+    if not target then self:_schedule_upload_comment_association(scope,linked) end
     if linked then
         if not target then
             self:_cancel_current_comment_marks("no corresponding bookstore chapter")
@@ -35843,12 +36283,12 @@ end
 
 function Plugin:_record_recent_read(path,book,record)
     path=normalized_reader_file(path) or tostring(path or "")
-    if path~="" and LocalLibrary.is_resource_path(path) then
+    local book_id=tostring((book and (book.book_id or book.bookId))
+        or (record and (record.book_id or record.bookId)) or "")
+    if path~="" and self:_is_recent_resource(path,book_id) then
         logger.warn("[MiuRead][RecentState] resource read ignored",path)
         return false
     end
-    local book_id=tostring((book and (book.book_id or book.bookId))
-        or (record and (record.book_id or record.bookId)) or "")
     if path=="" and book_id=="" then return false end
     if book_id=="" and not self:_home_enabled() and not self:_reader_session_is_weread() then
         return false
@@ -35871,6 +36311,9 @@ function Plugin:_record_recent_read(path,book,record)
     if effective_stamp<=0 then effective_stamp=stamp end
 
     local snapshot=self:_home_build_recent_snapshot(book_id,path,effective_stamp,book,record)
+    if record and tostring(record.chapter_uid or "")~="" then
+        snapshot.resume_chapter_uid=tostring(record.chapter_uid)
+    end
     if duplicate_session and current then
         -- A late canonical WeRead identity is an enrichment of the same Reader
         -- session, not another read event. Keep the original sequence/time and
@@ -36686,6 +37129,7 @@ function Plugin:onReaderReady()
             or tonumber(HOME_SESSION.reader_session_generation or 0)~=ready_session
             or reader_close_active() then return end
         self:_install_book_excerpt_highlight_action()
+        if self:_reader_session_is_weread() then self:_install_annotation_selection_actions() end
         self:_install_eink_dictionary_action()
         if whole_resume and self.sync then
             local pos=whole_resume.position
@@ -36746,7 +37190,7 @@ function Plugin:onReaderReady()
                     and tonumber(HOME_SESSION.reader_session_generation or 0)==ready_session then
                     local cached=require("miuread.personal_thoughts").load(self.store,id)
                     if cached then
-                        self:_apply_personal_thought_snapshot(id,cached.rows,tonumber(cached.checked_at),cached.present_ids)
+                        self:_apply_reader_cloud_annotations(id,cached.rows,tonumber(cached.checked_at),cached.present_ids)
                     end
                     self:_refresh_personal_thoughts(id,false)
                 end
@@ -37010,7 +37454,9 @@ function Plugin:onNetworkConnected()
             self._current_comment_marks_last=nil
             self:_schedule_comment_overlay_refresh(true)
             self:_schedule_next_comment_preload(3)
-            self:_refresh_personal_thoughts(self:_annotation_current_book_id(),true)
+            if not (self:_annotation_close_upload_enabled() and self:sync_local_annotations_now(true)) then
+                self:_refresh_personal_thoughts(self:_annotation_current_book_id(),true)
+            end
             local prefs=self.store:preferences().sync or {}
             if prefs.auto_latest_position~=false and not self._progress_check_running then
                 logger.info("[MiuRead][ResumeSync] reconcile_started","source=network_restored")
@@ -37610,20 +38056,23 @@ function Plugin:annotation_sync_visibility_menu()
     return rows
 end
 
-function Plugin:sync_local_annotations_now()
-    if not self:logged_in() then self:info("请先登录微信读书账号。") return false end
+function Plugin:sync_local_annotations_now(quiet)
+    if not self:logged_in() then
+        if not quiet then self:info("请先登录微信读书账号。") end
+        return false
+    end
     local current=self:_current_book_record()
     local book_id=current and current.book and tostring(current.book.book_id or current.book.bookId or "") or ""
     if book_id=="" then return false end
     if not self.annotation_async or self.annotation_async:busy() then
-        self:toast("正在同步，请稍后",1.5)
+        if not quiet then self:toast("正在同步，请稍后",1.5) end
         return false
     end
     if not self:_capture_local_annotation_snapshot("manual_sync") then
-        self:info("保存本地批注失败，请重试。")
+        if not quiet then self:info("保存本地批注失败，请重试。") end
         return false
     end
-    LocalAnnotationDatabase.retry_search_locations(self.store,book_id)
+    if not quiet then LocalAnnotationDatabase.retry_search_locations(self.store,book_id) end
     local prefs=U.copy(self:_annotation_sync_preferences())
     local book,record=U.copy(current.book),U.copy(current.record or {})
     local service=self.annotation_sync
@@ -37632,19 +38081,21 @@ function Plugin:sync_local_annotations_now()
     local started,err=self.annotation_async:run("annotation-sync",function()
         local result=service:sync_book(book,record,{preferences=prefs,limit=200})
         if result.ok~=false then
-            local pulled,snapshot=pcall(AnnotationSync.cloud_thought_snapshot,service.api,book_id)
-            if pulled then result.personal=snapshot else result.pull_failed=true end
+            local pulled,snapshot=pcall(AnnotationSync.cloud_annotation_snapshot,service.api,book_id)
+            if pulled then result.annotations=snapshot end
+            result.pull_failed=not pulled or not snapshot.thoughts or not snapshot.marks
         end
         return result
     end,function(reply)
         if session~=self.store:auth().login_session_id or account~=DownloadDatabase.account_key(self.store) then return end
         if not (reply and reply.ok and reply.value and reply.value.ok~=false) then
-            self:info("同步失败，请检查网络和登录后重试。")
+            if not quiet then self:info("同步失败，请检查网络和登录后重试。") end
             return
         end
         local result=reply.value
-        if result.personal then self:_accept_personal_thought_snapshot(book_id,result.personal) end
+        if result.annotations then self:_accept_cloud_annotation_snapshot(book_id,result.annotations) end
         self:_invalidate_annotation_sync_summary()
+        if quiet then return end
         if (tonumber(result.failed) or 0)>0 then
             self:status_toast("批注","有记录需要处理，可在批注列表内重试",3)
         elseif result.pull_failed then
@@ -37654,8 +38105,10 @@ function Plugin:sync_local_annotations_now()
         end
         if self:_annotation_current_book_id()==book_id then self:_show_reader_annotation_panel() end
     end,100)
-    if started then self:toast("正在同步批注…",2)
-    else self:info("无法开始同步："..tostring(err or "后台任务不可用")) end
+    if not quiet then
+        if started then self:toast("正在同步批注…",2)
+        else self:info("无法开始同步："..tostring(err or "后台任务不可用")) end
+    end
     return started==true
 end
 
@@ -37664,20 +38117,37 @@ function Plugin:_local_annotation_chapter_context(item,current,kind,reason,prepa
     local record=type(current.record)=="table" and current.record or {}
     local book=type(current.book)=="table" and current.book or {}
     local manual=reason=="manual_sync"
-    local selected,before,after="","",""
-    if manual and (kind=="highlight" or kind=="thought") then
-        selected,before,after=self:_reader_annotation_selection_context(item,kind)
-    end
     local anchor=(kind=="bookmark" and manual) and self:_reader_bookmark_anchor_text(item) or ""
+    local function capture(uid,index)
+        local selected,before,after="","",""
+        if kind=="highlight" or kind=="thought" then
+            local document=self.ui and self.ui.document
+            local cache=self._reader_annotation_context_cache
+            if not cache or cache.document~=document then
+                cache={document=document,entries={},bounds={}}
+                self._reader_annotation_context_cache=cache
+            end
+            local stable=LocalAnnotationDatabase.annotation_id(book.book_id or book.bookId,item)
+            local key=stable and (uid..":"..stable)
+            local saved=key and cache.entries[key]
+            if not saved then
+                local bounds=cache.bounds[uid]
+                if bounds==nil and uid~="" then
+                    bounds=require("miuread.comment_locator").chapterBounds(self.ui,record,uid,true) or false
+                    cache.bounds[uid]=bounds
+                end
+                saved={self:_reader_annotation_selection_context(item,kind,bounds)}
+                if key then cache.entries[key]=saved end
+            end
+            selected,before,after=unpack_args(saved)
+        end
+        return {chapter_uid=uid,chapter_idx=index,selected_text=selected,
+            context_before=before,context_after=after,anchor_text=anchor}
+    end
 
     local standalone_uid=tostring(record.chapter_uid or "")
     if standalone_uid~="" then
-        return {
-            chapter_uid=standalone_uid,
-            chapter_idx=tonumber((record.chapter_map or {})[1] and (record.chapter_map or {})[1].index) or 1,
-            selected_text=selected, context_before=before, context_after=after,
-            anchor_text=anchor,
-        }
+        return capture(standalone_uid,tonumber((record.chapter_map or {})[1] and (record.chapter_map or {})[1].index) or 1)
     end
 
     prepared=type(prepared)=="table" and prepared or {}
@@ -37685,7 +38155,7 @@ function Plugin:_local_annotation_chapter_context(item,current,kind,reason,prepa
         or (type(record.chapter_map)=="table" and record.chapter_map
         or (type(book.catalog)=="table" and book.catalog or {}))
     if #chapter_map==0 then
-        return {selected_text=selected,context_before=before,context_after=after,anchor_text=anchor}
+        return capture("",nil)
     end
 
     local toc=prepared.toc or (self.ui and self.ui.toc or nil)
@@ -37728,12 +38198,7 @@ function Plugin:_local_annotation_chapter_context(item,current,kind,reason,prepa
     local index=math.max(1,math.min(#chapter_map,math.floor(tonumber(toc_index) or 1)))
     local chapter=chapter_map[index] or {}
     local uid=tostring(chapter.uid or chapter.chapterUid or chapter.chapter_uid or "")
-    return {
-        chapter_uid=uid,
-        chapter_idx=tonumber(chapter.index) or index,
-        selected_text=selected, context_before=before, context_after=after,
-        anchor_text=anchor,
-    }
+    return capture(uid,tonumber(chapter.index) or index)
 end
 
 function Plugin:_capture_local_annotation_snapshot(reason)
@@ -39567,7 +40032,7 @@ function Plugin:_activate_dashwallpaper_file(path,index,name)
     return true
 end
 
-function Plugin:_dashwallpaper_apply_index(index,activate)
+function Plugin:_dashwallpaper_apply_index(index,activate,refresh_menu)
     local instance=self:_dashwallpaper_instance()
     if not instance then
         self:_set_lockscreen_pending_provider("dashwallpaper")
@@ -39578,8 +40043,16 @@ function Plugin:_dashwallpaper_apply_index(index,activate)
     index=math.max(1,tonumber(index) or 1)
     local wall=walls[index]
     if type(wall)~="table" then self:info("没有找到这个 DashWallpaper 壁纸源。") return false end
+    local pending=self:_home_preferences().lockscreen_pending_provider
+    if activate~=false and (pending or "")~="" and pending~="dashwallpaper" then
+        self:_set_lockscreen_pending_provider("")
+    end
     self:status_toast("DashWallpaper","正在更新“"..tostring(wall.name or "看板壁纸").."”",4)
+    local job={}
+    self._dashwallpaper_job=job
     UIManager:scheduleIn(.12,function()
+        if self._dashwallpaper_job~=job then return end
+        self._dashwallpaper_job=nil
         local ok,result,message=xpcall(function()
             return instance:downloadAndSave(wall,10)
         end,debug.traceback)
@@ -39600,9 +40073,8 @@ function Plugin:_dashwallpaper_apply_index(index,activate)
             self:info("DashWallpaper 已返回成功，但没有找到有效的壁纸文件。\n\n当前锁屏没有改变。")
             return
         end
-        self:_dashwallpaper_set_source(instance,index,wall.name)
         if activate~=false then
-            self:_activate_dashwallpaper_file(path,index,wall.name)
+            if self:_activate_dashwallpaper_file(path,index,wall.name) and refresh_menu then self:_refresh_miuread_menu() end
         elseif self:_home_lockscreen_provider()=="dashwallpaper" then
             local config_ok,config_err=self:_dashwallpaper_apply_config(path)
             if config_ok then self:status_toast("DashWallpaper","壁纸已更新",2.5)
@@ -39614,20 +40086,23 @@ function Plugin:_dashwallpaper_apply_index(index,activate)
     return true
 end
 
-function Plugin:_dashwallpaper_source_menu(first_use)
+function Plugin:_dashwallpaper_source_menu(first_use,keep_open)
     local instance=self:_dashwallpaper_instance()
     if not instance then
         return {{text="DashWallpaper 尚未加载",post_text="完整重启 KOReader 后继续",callback=function() self:_prompt_lockscreen_restart("dashwallpaper") end}}
     end
     local walls=type(instance.walls)=="table" and instance.walls or {}
     local rows={}
-    local current=tonumber(instance.auto_index) or tonumber(instance.settings and instance.settings:readSetting("auto_index")) or 1
     for i,wall in ipairs(walls) do
         local index=i
         rows[#rows+1]={
             text=tostring(wall.name or ("壁纸源 "..tostring(i))),radio=true,
-            checked_func=function() return not first_use and self:_home_lockscreen_provider()=="dashwallpaper" and current==index end,
-            callback=function() self:_dashwallpaper_apply_index(index,true) end,
+            keep_menu_open=keep_open==true,
+            checked_func=function()
+                local current=tonumber(instance.auto_index) or tonumber(instance.settings and instance.settings:readSetting("auto_index")) or 1
+                return not first_use and self:_home_lockscreen_provider()=="dashwallpaper" and current==index
+            end,
+            callback=function() self:_dashwallpaper_apply_index(index,true,keep_open) end,
         }
     end
     if #rows==0 then rows[#rows+1]={text="暂无壁纸源",post_text="请从 DashWallpaper 设置导入",enabled=false} end
@@ -39681,6 +40156,7 @@ function Plugin:_prompt_lockscreen_restart(provider)
 end
 
 function Plugin:_activate_inkstain_lockscreen()
+    self._dashwallpaper_job=nil
     local home,preferences=self:_home_preferences()
     local old=self:_home_lockscreen_provider(home)
     local dash_path=""
@@ -39712,10 +40188,11 @@ function Plugin:_activate_inkstain_lockscreen()
     return true
 end
 
-function Plugin:_activate_native_lockscreen(style)
+function Plugin:_activate_native_lockscreen(style,show_cover)
+    self._dashwallpaper_job=nil
     local home,preferences=self:_home_preferences()
     local old=self:_home_lockscreen_provider(home)
-    style=tostring(style or home.lockscreen_last_native_style or "frame")
+    style=tostring(style or self:_home_native_lockscreen_style(home))
     if style~="frame" and style~="fit" and style~="fill" then style="frame" end
     if old=="inkstain" then
         if not self:_inkstain_disable() then return false end
@@ -39724,17 +40201,18 @@ function Plugin:_activate_native_lockscreen(style)
     end
     home,preferences=self:_home_preferences()
     home.lockscreen_provider="native"
+    home.lockscreen_native_explicit=true
     home.lockscreen_pending_provider=""
     home.lockscreen_style=style
     home.lockscreen_last_native_style=style
-    home.lockscreen_recent=true
+    home.lockscreen_recent=show_cover~=false
     self:_save_home_preferences(home,preferences)
     self:_home_update_lockscreen_session(self._home_hero)
-    self:status_toast("锁屏壁纸","书籍封面 · "..(({frame="画框",fit="完整",fill="铺满"})[style] or "画框"),2.5)
+    self:status_toast("锁屏壁纸",self:_home_lockscreen_style_label(home),2.5)
     return true
 end
 
-function Plugin:_request_lockscreen_provider(provider)
+function Plugin:_request_lockscreen_provider(provider,show_dash_sources)
     provider=tostring(provider or "native")
     if not lockscreen_provider_valid(provider) then provider="native" end
     if provider=="native" then return self:_activate_native_lockscreen(self:_home_native_lockscreen_style()) end
@@ -39750,8 +40228,12 @@ function Plugin:_request_lockscreen_provider(provider)
         available=self:_dashwallpaper_available(); instance=self:_dashwallpaper_instance()
     end
     if instance then
-        if provider=="inkstain" then return self:_activate_inkstain_lockscreen() end
-        self:list("选择 DashWallpaper 壁纸源",self:_dashwallpaper_source_menu(true))
+        if provider=="inkstain" then
+            if self:_home_preferences().lockscreen_pending_provider=="dashwallpaper" then self:_set_lockscreen_pending_provider("") end
+            return self:_activate_inkstain_lockscreen()
+        end
+        if show_dash_sources then show_dash_sources()
+        else self:list("选择 DashWallpaper 壁纸源",self:_dashwallpaper_source_menu(true)) end
         return true
     end
     if available then
@@ -39838,7 +40320,7 @@ function Plugin:_reconcile_lockscreen_provider(show_notice)
     local changed=false
     local notice=nil
 
-    if provider=="native" and pending=="" then
+    if provider=="native" and pending=="" and home.lockscreen_native_explicit~=true then
         if ink.enabled or ink.active then
             home.lockscreen_provider="inkstain"; home.lockscreen_recent=true; changed=true
             notice="已识别现有墨痕锁屏设置"

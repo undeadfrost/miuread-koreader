@@ -317,7 +317,14 @@ function DownloadProgress:set_state(state)
     }
     local rows = {}
     rows[#rows + 1] = labels[state.stage] or tostring(state.stage or "处理中")
-    if total > 0 then rows[#rows + 1] = "章节 " .. tostring(current) .. " / " .. tostring(total) end
+    if tonumber(state.required_chapters) and tonumber(state.completed_chapters) then
+        rows[#rows + 1] = "已完成 " .. state.completed_chapters .. " / " .. state.required_chapters .. " 章"
+        if tonumber(state.restricted_chapters or 0)>0 then
+            rows[#rows + 1] = "受阅读权限限制 " .. state.restricted_chapters .. " 章"
+        end
+    elseif total > 0 and state.stage~="package" and state.stage~="catalog" then
+        rows[#rows + 1] = "章节 " .. tostring(current) .. " / " .. tostring(total)
+    end
     if state.chapter and state.chapter ~= "" then rows[#rows + 1] = clean_status(state.chapter, 120) end
     if state.batch_total and tonumber(state.batch_total) and tonumber(state.batch_total) > 0 then
         rows[#rows + 1] = "想法批次 " .. tostring(state.batch or 0) .. " / " .. tostring(state.batch_total)

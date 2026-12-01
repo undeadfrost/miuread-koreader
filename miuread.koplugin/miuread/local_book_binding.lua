@@ -31,6 +31,44 @@ function Binding.upload_key(account,id)
     if not account:match("^%d+$") or not id:match("^CB_[%w_%-]+$") then return nil end
     return "upload:"..account..":"..id
 end
+function Binding.is_store_book_id(id)
+    return type(id)=="string" and #id<=128 and id:match("^[%w_%-]+$")~=nil
+        and not id:match("^CB_") and not id:match("^MP_")
+end
+
+function Binding.search_books(data,upload)
+    local Bookstore=require("miuread.bookstore_data")
+    local books,stats={}, {returned=0,invalid=0,excluded=0}
+    local groups={[0]=true,[10]=true,[16]=true,[17]=true}
+    local function visit(row,depth,eligible)
+        if type(row)~="table" or next(row)==nil or depth>5 then return end
+        if type(row.books)=="table" or type(row.results)=="table" or type(row.updated)=="table"
+            or type(row.data)=="table" or #row>0 then
+            local scope=tonumber(row.scope)
+            local allowed=eligible and (scope==nil or groups[scope]==true)
+            for _,list in ipairs({row.books or false,row.results or false,row.updated or false,row.data or false,row}) do
+                if list==row then
+                    for _,child in ipairs(list) do visit(child,depth+1,allowed) end
+                else
+                    visit(list,depth+1,allowed)
+                end
+            end
+        else
+            stats.returned=stats.returned+1
+            local book=Bookstore.book(row)
+            if not book then stats.invalid=stats.invalid+1
+            elseif upload and (not eligible or not Binding.is_store_book_id(book.bookId)) then
+                stats.excluded=stats.excluded+1
+            else
+                book.catalog=row.catalog
+                books[#books+1]=book
+            end
+        end
+    end
+    visit(data,0,true)
+    return books,stats
+end
+
 local function upload_key(key)
     return type(key)=="string" and key:match("^upload:%d+:CB_[%w_%-]+$")~=nil
 end
@@ -75,7 +113,7 @@ function Binding:bind(path,book,chapters)
     local id=tostring(book and (book.bookId or book.book_id) or "")
     if id=="" then return false,"bookId missing" end
     local cloud=upload_key(path)
-    if cloud and not id:match("^%d+$") then return false,"请选择微信读书书城版" end
+    if cloud and not Binding.is_store_book_id(id) then return false,"请选择微信读书书城版" end
     local result={bookId=id,title=tostring(book.title or book.name or id),author=tostring(book.author or ""),catalog={}}
     for _,ch in ipairs(chapters or {}) do
         local uid=tostring(ch.chapterUid or ch.uid or ch.chapter_uid or "")

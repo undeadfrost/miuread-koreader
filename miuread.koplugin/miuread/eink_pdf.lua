@@ -20,7 +20,9 @@ function Pdf.time_version(record)
     if id=="" or tostring(row.book_id or row.bookId or "")~=id
         or not row.file or row.file~=record.path then return nil end
     local version=tonumber(row.pdf_book_version)
-    if version and version>0 and version<=2147483647 and version%1==0 then return version end
+    -- The original PDF route records zero when book/info has no version.
+    -- Zero is valid only for an exact, installed E-Ink PDF record.
+    if version and version>=0 and version<=2147483647 and version%1==0 then return version end
 end
 
 function Pdf.progress(response,id)

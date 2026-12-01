@@ -69,7 +69,7 @@ local function review_range(Source,aligned,groups,first,last,quote)
                     local source=aligned.source.rows
                     local bias=a-source[ar].first
                     if (bias==0 or bias==1) and b==source[br].last+bias then
-                        if basis~=nil and basis~=bias then return nil end
+                        if basis~=nil and basis~=bias then return nil,nil,nil,true end
                         basis=bias
                         if ar==first and br==last and Source.compact_text(abstract)==compact_quote then
                             exact=true
@@ -86,6 +86,7 @@ local function review_range(Source,aligned,groups,first,last,quote)
     if basis~=nil and (exact or (left and right)) then
         return selected_start+basis,selected_end+basis
     end
+    return nil,nil,basis
 end
 
 function M.annotation_range(native,reader,book_id,uid,version,record,row,quote,groups,cache_only)
@@ -96,8 +97,9 @@ function M.annotation_range(native,reader,book_id,uid,version,record,row,quote,g
     if not aligned then return nil,err end
     local first,last=Source.annotation_selection(aligned,quote,row.context_before,row.context_after)
     if not first then return nil,last end
-    local start,stop=review_range(Source,aligned,groups,first,last,quote)
+    local start,stop,review_basis,conflict=review_range(Source,aligned,groups,first,last,quote)
     if start~=nil then return start,stop,"eink_chapter_review_range" end
+    if conflict then return nil,"eink_source_search_anchor_unconfirmed" end
     local source=aligned.source.rows
     local checked={}
     local attempts=0
@@ -115,9 +117,22 @@ function M.annotation_range(native,reader,book_id,uid,version,record,row,quote,g
                     if (bias==0 or bias==1) and stop==b.last+bias then
                         return source[first].first+bias,source[last].last+bias,"eink_chapter_search"
                     end
+                    conflict=true
                 end
                 if attempts>=3 then break end
             end
+        end
+    end
+    -- Search can return no unique hit for punctuation or repeated wording.
+    -- The same-version chapter alignment supports the standard review range
+    -- when the exact selection round-trips and no other evidence disagrees.
+    if not conflict and (review_basis==nil or review_basis==0) then
+        local native_first,native_last=source[first].first,source[last].last
+        local local_first,local_last=Source.annotation_range(aligned,native_first.."-"..native_last)
+        local rendered=aligned.rendered.rows
+        if local_first==rendered[first].byte-1
+            and local_last==(rendered[last+1] and rendered[last+1].byte-1 or #aligned.rendered.text) then
+            return native_first,native_last,"eink_chapter_source_range"
         end
     end
     return nil,"eink_source_search_anchor_unconfirmed"

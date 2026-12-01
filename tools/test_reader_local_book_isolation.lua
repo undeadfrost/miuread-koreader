@@ -138,6 +138,7 @@ load_plugin_methods(ROOT,{
     "_page_transition_active",
     "_finish_page_transition",
     "_record_recent_read",
+    "_is_recent_resource",
     "_abort_rebuild_candidate_on_filemanager",
     "_local_comment_enabled",
     "_active_reader_body_font_name",
@@ -252,6 +253,7 @@ local function new_plugin(opts)
             gesture_guard_calls=gesture_guard_calls+1
         end,
         _open_sync_begin=function() end,
+        _install_annotation_selection_actions=function() end,
         _install_book_excerpt_highlight_action=function()
             excerpt_calls=excerpt_calls+1
         end,
@@ -456,6 +458,47 @@ do
     c=p:_counters()
     assert(c.recent_persisted_calls==1,"WeRead book onReaderReady must record recent read")
     assert(device_state_refreshes==1,"WeRead book onReaderReady should refresh device state")
+end
+
+-- Reopen a WeRead book with a persisted personal-thought snapshot.
+do
+    scheduled={}
+    local p=new_plugin({is_weread=true})
+    local cached={rows={{review_id="existing"}},checked_at="123",present_ids={existing=true}}
+    local applied,pulled=false,false
+    p.store.recover_miuread_file=function() return {book_id="CB_cached"},{} end
+    function p:_apply_reader_cloud_annotations(book_id, rows, checked_at, present_ids)
+        assert(book_id=="CB_cached" and rows==cached.rows and checked_at==123 and present_ids==cached.present_ids)
+        applied=true
+    end
+    function p:_refresh_personal_thoughts(book_id,force)
+        assert(applied and book_id=="CB_cached" and force==false)
+        pulled=true
+    end
+    env.require=function(name)
+        if name=="miuread.personal_thoughts" then
+            return {load=function(store,book_id)
+                assert(store==p.store and book_id=="CB_cached")
+                return cached
+            end}
+        end
+        return require(name)
+    end
+    p:onReaderReady()
+    local function run_task(delay)
+        for i,task in ipairs(scheduled) do
+            if task.delay==delay then
+                table.remove(scheduled,i)
+                task.fn()
+                return
+            end
+        end
+        error("Reader startup task was not scheduled: "..delay)
+    end
+    run_task(.05)
+    run_task(1.4)
+    env.require=nil
+    assert(applied and pulled,"opening a book must restore cached thoughts before refreshing the cloud")
 end
 
 -- 6. onCloseDocument ignores metatable ReaderUI.tearing_down==true and finalizes plugin-mode native close immediately

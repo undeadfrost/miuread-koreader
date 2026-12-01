@@ -1663,7 +1663,7 @@ function Downloader:_download_pdf(book,opt,progress,checkpoint,native)
             pdf_login_session=online and self.store:auth().login_session_id or nil,
             eink_content_mode=opt.eink_content_mode,complete=true,pending_file=pending,
             pending_install=pending~=nil,expected_chapter_count=0,chapter_count=0,
-            sync_enabled=false,progress_sync_enabled=false,read_report_enabled=version>0}
+            sync_enabled=false,progress_sync_enabled=false,read_report_enabled=version>=0}
     end
     local ok,record=pcall(publish_pdf)
     os.remove(stage)
@@ -1983,6 +1983,18 @@ function Downloader:_book_once(input, opt, progress)
     opt.title_transform_version=tonumber(cache.manifest.title_transform_version) or TITLE_TRANSFORM_VERSION
     session = cache.manifest.session
     local failure_map, restricted_map = {}, {}
+    local completed_by_uid={}
+    local completed_count,restricted_count=0,0
+    local report_progress=progress
+    progress=function(stage,current,total,title,detail)
+        detail=detail or {}
+        if stage~="package" and stage~="coordinate" then
+            detail.completed_chapters=completed_count
+            detail.required_chapters=expected-restricted_count
+            detail.restricted_chapters=restricted_count
+        end
+        report_progress(stage,current,total,title,detail)
+    end
     local network_failure_streak=0
     local requested_annotations=opt.annotations==true
     local run_annotations
@@ -2092,6 +2104,10 @@ function Downloader:_book_once(input, opt, progress)
 
     local function mark_failure(chapter, message)
         local uid = tostring(chapter.chapterUid or chapter.uid)
+        if completed_by_uid[uid] then
+            completed_by_uid[uid]=nil
+            completed_count=completed_count-1
+        end
         local item = {uid=uid, title=chapter.title, error=tostring(message)}
         failure_map[uid] = item
         local failed_entry = cache.manifest.chapters[uid] or {uid=uid, title=chapter.title}
@@ -2104,6 +2120,7 @@ function Downloader:_book_once(input, opt, progress)
 
     local function mark_restricted(chapter, message)
         local uid=tostring(chapter.chapterUid or chapter.uid)
+        if not restricted_map[uid] then restricted_count=restricted_count+1 end
         restricted_map[uid]={uid=uid,title=chapter.title,error=tostring(message)}
         failure_map[uid]=nil
         local entry=cache.manifest.chapters[uid] or {uid=uid,title=chapter.title}
@@ -2116,6 +2133,16 @@ function Downloader:_book_once(input, opt, progress)
         logger.info("[MiuRead][Download] chapter limited by official preview",
             "chapter=",uid,"title=",tostring(chapter.title or ""))
         return true
+    end
+
+    local function mark_complete(uid)
+        if not completed_by_uid[uid] then
+            completed_by_uid[uid]=true
+            completed_count=completed_count+1
+        end
+        if restricted_map[uid] then restricted_count=restricted_count-1 end
+        restricted_map[uid]=nil
+        failure_map[uid]=nil
     end
 
     local function finalize_chapter(chapter,index,entry,body,style,annotation,detail_message)
@@ -2395,8 +2422,7 @@ function Downloader:_book_once(input, opt, progress)
             if cached_path then
                 local valid,validation_error=validate_cached_chapter(cached_path)
                 if valid and (not cached_translation or translation_generation.content_ready(U.read_file(cached_path,true))) then
-                    failure_map[uid] = nil
-                    restricted_map[uid] = nil
+                    mark_complete(uid)
                     chapters_from_checkpoint = chapters_from_checkpoint + 1
                     -- Verifying a long completed checkpoint can outlast the stall
                     -- window; report each reused chapter so the parent sees progress.
@@ -2489,6 +2515,8 @@ function Downloader:_book_once(input, opt, progress)
                 if reason:find("[MiuReadTranslationContentPending]",1,true) then error(downloaded) end
                 if Http.is_rate_limit_error(downloaded) then error(downloaded) end
                 if Http.is_auth_error(downloaded) then error(downloaded) end
+                if reason:find("E-Ink 解密组件不可用",1,true)
+                    or reason:find("E-Ink 解压组件不可用",1,true) then error(downloaded,0) end
                 if Http.is_network_error(downloaded) then
                     if opt.eink_content_mode=="eink-online" and not opt.prefetch_hidden then
                         return mark_failure(chapter,downloaded)
@@ -2642,8 +2670,8 @@ function Downloader:_book_once(input, opt, progress)
         entry = finalize_chapter(chapter,index,entry,body,style,annotation)
         local final_path, final_error = cache_load_final_source(cache, entry)
         if not final_path then return mark_failure(chapter, final_error) end
-        failure_map[uid] = nil
-        restricted_map[uid] = nil
+        mark_complete(uid)
+        progress("resume",index,expected,chapter.title,{message="已校验本章正文"})
         body, annotation, new_assets = nil, nil, nil
         collectgarbage("collect")
         return true

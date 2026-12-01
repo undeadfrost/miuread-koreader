@@ -272,6 +272,13 @@ local pdf_record={path="/books/uploaded.pdf",book={book_id="CB_upload_fixture"},
 local ReadtimeMetadata=require("miuread.readtime_metadata")
 local time_version,version_source=ReadtimeMetadata.resolve({},pdf_record)
 assert(time_version==4 and version_source=="pdf_file_record","legacy native PDF lost its verified version")
+local zero_pdf={path=pdf_record.path,book=pdf_record.book,record={document_format="pdf",complete=true,
+    file=pdf_record.path,book_id=pdf_record.book.book_id,eink_content_mode="eink-offline",pdf_book_version=0}}
+assert(Pdf.time_version(zero_pdf)==0)
+local zero_version,zero_source=ReadtimeMetadata.resolve({},zero_pdf)
+assert(zero_version==0 and zero_source=="pdf_file_record")
+zero_pdf.record.pdf_book_version=nil
+assert(Pdf.time_version(zero_pdf)==nil)
 local sync_source=assert(io.open("miuread.koplugin/miuread/sync.lua","rb"))
 local sync_text=sync_source:read("*a");sync_source:close()
 local gate_start=assert(sync_text:find("function Sync:_read_report_allowed(",1,true))

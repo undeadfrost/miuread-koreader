@@ -31,6 +31,37 @@ function M.page(ui,screen)
     return ok and result~="" and result or nil
 end
 
+function M.chapter_samples(ui,screen,bounds)
+    local samples={}
+    local document=ui and ui.document
+    if bounds and document and type(document.getPageXPointer)=="function"
+        and type(document.getTextFromXPointers)=="function" and type(document.getPageCount)=="function"
+        and type(document.getPageFromXPointer)=="function" then
+        pcall(function()
+            local first=bounds.single and 1 or document:getPageFromXPointer(bounds.start)
+            local last=bounds.ending and document:getPageFromXPointer(bounds.ending) or document:getPageCount()
+            if not (first and last and first<=last) then return end
+            local seen={}
+            for _,page in ipairs({first,math.floor((first+last)/2),last-1}) do
+                if page>=first and page<last and not seen[page] then
+                    seen[page]=true
+                    local a=page==first and bounds.start or document:getPageXPointer(page)
+                    local b=document:getPageXPointer(page+1)
+                    if a and b then
+                        local text=as_text(document:getTextFromXPointers(a,b,false))
+                        if text~="" then samples[#samples+1]=text end
+                    end
+                end
+            end
+        end)
+    end
+    if #samples==0 then
+        local sample=M.page(ui,screen)
+        if sample then samples[1]=sample end
+    end
+    return samples
+end
+
 function M.language(value)
     local language=U.trim(tostring(value or "")):lower():gsub("_","-")
     if language:match("^%a%a%a?$") or language:match("^%a%a%a?%-%a%a$") then return language end

@@ -10,7 +10,7 @@ local bit = require("bit")
 local AnnotationSync = {}
 AnnotationSync.__index = AnnotationSync
 
-local COORD_VERSION = 3
+local COORD_VERSION = 4
 local COORD_SOURCE = "raw_xhtml"
 
 local function scalar(value)
@@ -79,14 +79,27 @@ local function matches_chapter(row,uid)
         and tostring(row.chapterUid or row.chapterId or row.chapter_uid or "")==tostring(uid)
 end
 
-local function find_bookmark_match(records, range_key, expected_type, remote_id, uid)
+local function bookmark_style(drawer)
+    if drawer=="underscore" then return 0 end
+    if drawer=="lighten" or drawer=="invert" then return 1 end
+end
+
+function AnnotationSync.bookmark_drawer(row)
+    if tonumber(row.type or row.bookmarkType or row.markType)~=1 then return nil end
+    local style=tonumber(row.style)
+    if style==0 then return "underscore" end
+    if style==1 then return "lighten" end
+end
+
+local function find_bookmark_match(records, range_key, expected_type, remote_id, uid, style)
     range_key = tostring(range_key or "")
     remote_id = tostring(remote_id or "")
     for _, row in ipairs(records or {}) do
         local rid = bookmark_remote_id(row)
         if remote_id~="" and rid==remote_id then return row,rid end
         if remote_id=="" and rid~="" and matches_chapter(row,uid) and range_key~="" and record_range(row)==range_key
-            and tonumber(row.type or row.bookmarkType or row.markType)==tonumber(expected_type) then
+            and tonumber(row.type or row.bookmarkType or row.markType)==tonumber(expected_type)
+            and (style==nil or tonumber(row.style)==style) then
             return row,rid
         end
     end
@@ -189,6 +202,9 @@ function AnnotationSync:_verify_coordinate_basis(_,chapter_ctx)
     local source=chapter_ctx and chapter_ctx.coord_source
     if source=="eink_chapter_search" or source=="eink_chapter_review_range" then
         return {status="official_verified",checked=1,matched=1,exact=1}
+    end
+    if source=="eink_chapter_source_range" then
+        return {status="local_verified",checked=1,matched=1,exact=1}
     end
     return {status="mismatch",error="eink_coordinate_basis_missing"}
 end
@@ -295,7 +311,8 @@ function AnnotationSync:_locate_with_chapter_candidates(book, record, row, cache
         end
         if ok and first==nil and not plain and row.kind~="bookmark"
             and (last=="eink_search_not_unique" or last=="eink_search_quote_unavailable"
-                or last=="eink_search_quote_mismatch") then
+                or last=="eink_search_quote_mismatch" or last=="eink_search_offsets_missing"
+                or last=="eink_search_offsets_disagree" or last=="eink_search_chapter_mismatch") then
             ok,first,last,coord_source=locate_from_source(false)
         end
         if not ok then return nil,nil,tostring(first),"locate" end
@@ -328,13 +345,13 @@ function AnnotationSync:_bookmark_payload(row, located, version, prefs)
         chapterIdx=tonumber(row.chapter_idx) or 0,
         bookVersion=tonumber(version) or 0,
         type=is_bookmark and 0 or 1,
-        style=is_bookmark and 0 or tonumber(prefs.highlight_style) or 1,
+        style=is_bookmark and 0 or bookmark_style(row.drawer) or tonumber(prefs.highlight_style) or 1,
         range=tostring(located.range or ""),
         -- WeRead Web passes the selected UTF-8 text verbatim into ADD_BOOKMARK.
         markText=tostring(located.mark_text or ""),
     }
-    -- The Web corner-bookmark request has no colorStyle field. Highlight
-    -- requests do, and their default is color 0 with underline style 1.
+    -- The E-Ink write removes colorStyle; its style field distinguishes the
+    -- straight underline (0) and filled highlight (1).
     if not is_bookmark then payload.colorStyle=tonumber(prefs.highlight_color) or 0 end
     return payload
 end
@@ -536,6 +553,27 @@ function AnnotationSync.cloud_thought_snapshot(api,book_id)
     local checked_at=os.time()
     local rows,present_ids=AnnotationSync.cloud_thoughts(api,book_id)
     return {rows=rows,present_ids=present_ids,checked_at=checked_at}
+end
+
+function AnnotationSync.cloud_annotation_snapshot(api,book_id)
+    local checked_at=os.time()
+    local snapshot={checked_at=checked_at}
+    local review_ok,review=pcall(AnnotationSync.cloud_thought_snapshot,api,book_id)
+    if review_ok then snapshot.thoughts=review end
+    local marks=fetch_cloud_annotations(api,book_id,false)
+    if marks then
+        snapshot.marks={}
+        for _,row in ipairs(marks) do
+            local id=bookmark_remote_id(row)
+            snapshot.marks[id]={style=tonumber(row.style),type=tonumber(row.type or row.bookmarkType or row.markType),
+                chapter_uid=scalar(row.chapterUid or row.chapterId or row.chapter_uid),
+                range=record_range(row),book_version=positive_version(row.bookVersion)}
+        end
+    end
+    if not snapshot.thoughts and not snapshot.marks then
+        error("未能完整读取微信读书批注",0)
+    end
+    return snapshot
 end
 
 function AnnotationSync.cloud_thought_position(api,book_id,review_id)
@@ -745,7 +783,8 @@ function AnnotationSync:sync_book(book, record, options)
             if is_review then
                 match, matched_id = find_review_match(cloud_rows, row.range_key, row.note, row.remote_id, row.chapter_uid)
             else
-                match, matched_id = find_bookmark_match(cloud_rows, row.range_key, expected_type, row.remote_id, row.chapter_uid)
+                match, matched_id = find_bookmark_match(cloud_rows, row.range_key, expected_type, row.remote_id,
+                    row.chapter_uid,bookmark_style(row.drawer))
             end
         end
 
@@ -787,8 +826,8 @@ function AnnotationSync:sync_book(book, record, options)
                             bookId=book_id, chapterUid=row.chapter_uid,
                         })
                     end
-                    local confirmed=ok and type(value)=="table" and annotation_flag(value.succ)==true
-                    if ok and not confirmed then
+                    local confirmed=false
+                    if ok then
                         local fresh=fetch_cloud_annotations(self.api,book_id,is_review)
                         local find=is_review and review_remote_id or bookmark_remote_id
                         if fresh then
@@ -821,7 +860,8 @@ function AnnotationSync:sync_book(book, record, options)
                 stage_log(row,"edit",false,reason)
             end
         elseif row.sync_state == "unknown" then
-            if cloud_rows and match then
+            if cloud_rows and match and (is_review or row.kind=="bookmark" or bookmark_style(row.drawer)==nil
+                or tonumber(match.style)==bookmark_style(row.drawer)) then
                 local rid = matched_id or (is_review and review_remote_id(match) or bookmark_remote_id(match))
                 LocalDB.mark_synced(self.store, book_id, row.local_id, rid, row.range_key, version)
                 result.synced = result.synced + 1
@@ -895,7 +935,8 @@ function AnnotationSync:sync_book(book, record, options)
                         if is_review then
                             match, matched_id = find_review_match(cloud_rows, located.range, row.note, row.remote_id, row.chapter_uid)
                         else
-                            match, matched_id = find_bookmark_match(cloud_rows, located.range, expected_type, row.remote_id, row.chapter_uid)
+                            match, matched_id = find_bookmark_match(cloud_rows, located.range, expected_type, row.remote_id,
+                                row.chapter_uid,bookmark_style(row.drawer))
                         end
                     end
                     if match then
@@ -955,7 +996,8 @@ function AnnotationSync:sync_book(book, record, options)
                                 local confirmed_id
                                 local flag
                                 if type(value)=="table" then flag=value.succ end
-                                if remote_id~="" and (flag==nil or annotation_flag(flag)==true) then
+                                if remote_id~="" and (flag==nil or annotation_flag(flag)==true)
+                                    and (is_review or row.kind=="bookmark" or bookmark_style(row.drawer)==nil) then
                                     confirmed_id=remote_id
                                 else
                                     local fresh=fetch_cloud_annotations(self.api,book_id,is_review)
@@ -963,7 +1005,10 @@ function AnnotationSync:sync_book(book, record, options)
                                     if is_review then
                                         confirmed,id=find_review_match(fresh,located.range,row.note,remote_id,row.chapter_uid)
                                     else
-                                        confirmed,id=find_bookmark_match(fresh,located.range,expected_type,remote_id,row.chapter_uid)
+                                        confirmed,id=find_bookmark_match(fresh,located.range,expected_type,remote_id,row.chapter_uid,
+                                            bookmark_style(row.drawer))
+                                        if confirmed and bookmark_style(row.drawer)~=nil
+                                            and tonumber(confirmed.style)~=bookmark_style(row.drawer) then confirmed=nil end
                                     end
                                     if confirmed and matches_chapter(confirmed,row.chapter_uid) and record_range(confirmed)==located.range then
                                         confirmed_id=id
@@ -971,6 +1016,7 @@ function AnnotationSync:sync_book(book, record, options)
                                 end
                                 if not confirmed_id or confirmed_id=="" then
                                     remember_error(row, "unknown", "E-Ink 尚未确认批注的位置及编号", "readback", {
+                                        remote_id=remote_id~="" and remote_id or nil,
                                         range_key=located.range, book_version=write_version or 0,
                                         chapter_uid=row.chapter_uid, chapter_idx=row.chapter_idx,
                                         coord_version=COORD_VERSION, coord_source=chapter_ctx.coord_source or COORD_SOURCE, coord_verify=effective_verify,

@@ -1,6 +1,7 @@
 -- E-Ink 2.1.2 ReportService: hour buckets and time-only BaseBookReadPostBody.
 -- Endpoint/auth reference: teng-lin/weread-omni 88bd2e095d7d7ee423eaadf8f40653e72c5be6d4 (MIT).
 local Digest = require("miuread.digests")
+local bit = require("bit")
 local M = {sign=require("miuread.readtime_signature").sign}
 -- E-Ink 2.1.2 classes5.dex: FeatureGuestTokenWrapper passes this public
 -- client default to StringFeatureWrapper. Encrypt's empty-feature branch

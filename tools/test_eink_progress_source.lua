@@ -1,9 +1,18 @@
 package.path="./miuread.koplugin/?.lua;"..package.path
 package.loaded["libs/libkoreader-lfs"]={}
-package.loaded["util"]={}
+package.loaded["util"]={splitToArray=function(value)
+    local parts={}
+    for part in value:gmatch("[^-]+") do parts[#parts+1]=part end
+    return parts
+end}
 package.loaded["miuread.json"]={}
 local U=require("miuread.util")
 local Source=require("miuread.eink_progress_source")
+local Map=require("miuread.local_chapter_map")
+local sample="这是第一次阅读时看到的一段引文。".."另外一段文字用来确认书城版本中的章节。".."最后这段原文也应该出现在同一章内。"
+assert(Map.same_book_title("《大奉打更人》","大奉打更人"))
+assert(Map.prove_chapter_sample(sample,"章节前文。"..sample.."章节后文。"))
+assert(not Map.prove_chapter_sample(sample,sample..sample))
 
 local phrase="A bright morning brought two new visitors."
 local prefix='<html><head><style>hidden CSS</style></head><body><p data-test="a>b">🌕 &amp; '
@@ -90,6 +99,9 @@ local function review_group(text,offset_bias)
     return {range=("%d-%d"):format(start,stop),texts={{abstract="review body"},{abstract=text}}}
 end
 local unavailable={request=function() return {totalCount=0,result={}} end}
+local fallback_a,fallback_b,fallback_basis=Coordinates.annotation_range(unavailable,reader,"fixture","40",17,
+    record,selected,"bright")
+assert(fallback_a==bright-1 and fallback_b==bright-1+#"bright" and fallback_basis=="eink_chapter_source_range")
 local left_review=review_group("A bright",0)
 local right_review=review_group("new visitors.",0)
 local a,b,verification=Coordinates.annotation_range(unavailable,reader,"fixture","40",17,
@@ -98,8 +110,8 @@ local morning=expected+#"A bright "
 assert(a==morning and b==morning+#"morning" and verification=="eink_chapter_review_range")
 assert(Coordinates.annotation_range(unavailable,reader,"fixture","40",17,
     record,{},"A bright",{left_review})==expected)
-assert(not Coordinates.annotation_range(unavailable,reader,"fixture","40",17,
-    record,{},"morning",{left_review}))
+assert(Coordinates.annotation_range(unavailable,reader,"fixture","40",17,
+    record,{},"morning",{left_review})==morning)
 assert(not Coordinates.annotation_range(unavailable,reader,"fixture","40",17,
     record,{},"morning",{left_review,review_group("new visitors.",1)}))
 

@@ -36,7 +36,62 @@ U.atomic_write=function(path,body)
 end
 
 local Binding=require("miuread.local_book_binding")
+local books,stats=Binding.search_books({books={},results={
+    {scope=16,books={{bookInfo={bookId="WEB_123_1",title="网文",format="txt"}}}},
+    {scope=14,books={{bookInfo={bookId="234",title="有声书"}}}},
+    {scope=17,books={{bookInfo={book_id="345",title="电子书",publisher="出版社"}},
+        {bookId="CB_upload",title="个人上传书"},{title="缺少 ID"}}},
+}},true)
+assert(#books==2 and books[1].bookId=="WEB_123_1" and books[2].publisher=="出版社")
+assert(stats.returned==5 and stats.invalid==1 and stats.excluded==2)
+local _,empty_stats=Binding.search_books({books={},results={}},true)
+assert(empty_stats.returned==0,"empty search groups are not malformed books")
+assert(not Binding.is_store_book_id("CB_alt") and not Binding.is_store_book_id("../999"))
 local Map=require("miuread.local_chapter_map")
+assert(Map.candidate_title("《示例书》","示例书（修订版）"))
+assert(not Map.candidate_title("示例书","示例书二"))
+local chapter_candidates=Map.chapter_candidates({{title="第二十一章 新篇"}},1,{
+    {chapterUid="4001",title="第21章 新篇（上）"},
+    {chapterUid="4002",title="第二十二章 下篇"},
+})
+assert(#chapter_candidates==1 and chapter_candidates[1].chapterUid=="4001")
+local evidence=("足够长的章内正文"..string.rep("甲乙丙丁",14).."与两端字符均不同的最后一个句子和页尾")
+assert(Map.prove_chapter_samples({"屏幕当前页没有正文",evidence},"本章标题"..evidence))
+assert(not Map.prove_chapter_samples({evidence},evidence..evidence))
+local file=assert(io.open("miuread.koplugin/main.lua","rb"))
+local plugin_source=file:read("*a")
+file:close()
+local start=assert(plugin_source:find("function Plugin:_schedule_upload_comment_association(",1,true))
+local stop=assert(plugin_source:find("function Plugin:_local_book_search_dialog(",start,true))
+local reader,task,quiet_runs={},nil,0
+local schedule_env={Plugin=reader,HOME_SESSION={},reader_close_active=function() return false end,
+    UIManager={scheduleIn=function(_,_,callback) task=callback end}}
+setfenv(assert(loadstring(plugin_source:sub(start,stop-1))),setmetatable(schedule_env,{__index=_G}))()
+reader.ui={document={}}
+reader.interactive_network_async={busy=function() return false end}
+function reader:_comment_binding_key() return "uploaded", {title="示例书"} end
+function reader:logged_in() return true end
+function reader:_network_radio_hint() return true end
+function reader:_thoughts_enabled() return true end
+function reader:_reader_background_idle() return true end
+function reader:_public_comment_scope() return {chapter_uid="1"} end
+function reader:_linked_comment_target() end
+function reader:_local_book_search(title,after,quiet)
+    assert(title=="示例书" and type(after)=="function" and quiet)
+    quiet_runs=quiet_runs+1
+    return true
+end
+reader:_schedule_upload_comment_association({chapter_uid="1"})
+local stale=assert(task)
+reader.ui.document={}
+stale()
+assert(quiet_runs==0,"discard an automatic search after a document switch")
+reader:_schedule_upload_comment_association({chapter_uid="1"})
+assert(task~=stale)
+task()
+task=nil
+reader:_schedule_upload_comment_association({chapter_uid="1"})
+assert(quiet_runs==1 and task==nil,"reuse the background attempt instead of searching repeatedly")
 local Reading=require("miuread.comment_reading")
 local Locator=require("miuread.comment_locator")
 local Sync=require("miuread.comment_sync")

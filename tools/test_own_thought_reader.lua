@@ -33,7 +33,7 @@ function plugin:_personal_thought_rows()
 end
 function plugin:info() end
 
-local own={drawer="underscore",note="Mine",pos0="x",datetime="now"}
+local own={drawer="underscore",note="Mine",pos0="x",datetime="now",miu_annotation_anchor="existing"}
 local other={drawer="underscore",pos0="y"}
 local boxes={
     {index=1,rect={x=20,y=20,w=100,h=10}},
@@ -127,23 +127,24 @@ assert(#Personal.combine({local_copy},snapshot)==0)
 -- The local mirror follows the KOReader sidecar only after the sidecar saves.
 local row={present=true,kind="thought",sync_state="synced",remote_id="r1",source_path="book.epub",
     chapter_uid="1",range_key="12-18",last_attempt_at=15,note="Old"}
-local item={drawer="underscore",note="Old"}
+local item={drawer="underscore",note="Old",miu_annotation_anchor="existing"}
 local saved,stored,held=0,0,0
 local fail_disk=false
-local function replay(thoughts,checked_at,present)
-    return plugin:_apply_personal_thought_snapshot("book",thoughts,checked_at,present)
+local function replay(thoughts,checked_at,present,marks)
+    return plugin:_apply_reader_cloud_annotations("book",thoughts,checked_at,present,marks,checked_at)
 end
 env.normalized_reader_file=function(path) return path end
 env.UIManager.setDirty=function() end
-env.LocalAnnotationDatabase.thoughts=function() return {row} end
-env.LocalAnnotationDatabase.apply_phone_thought=function(_,_,target,content)
-    assert(saved>stored and item.note==content and target==row)
+env.LocalAnnotationDatabase.linked=function() return {row} end
+local removed=false
+env.LocalAnnotationDatabase.apply_cloud_change=function(_,_,target,content)
+    assert(saved>stored and (removed or item.note==content) and target==row)
     stored=stored+1
     return true
 end
 env.LocalAnnotationDatabase.annotation_id=function() return "highlight-only" end
 env.LocalAnnotationDatabase.hold_local=function(_,_,id) assert(id=="highlight-only"); held=held+1 end
-load("_apply_personal_thought_snapshot","_accept_personal_thought_snapshot")
+load("_apply_reader_cloud_annotations","_accept_cloud_annotation_snapshot")
 function plugin:_current_document_path() return "book.epub" end
 function plugin:_annotation_find_reader_item() return item end
 function plugin:_capture_local_annotation_snapshot() return true end
@@ -169,4 +170,23 @@ assert(item.note=="local draft" and stored==1)
 item.note=row.note
 replay({},19,{})
 assert(item.drawer and not item.note and stored==2 and held==1)
+plugin.ui.annotation.annotations={item}
+plugin.ui.bookmark.removeItem=function(_,target,index)
+    assert(target==item)
+    table.remove(plugin.ui.annotation.annotations,index)
+    removed=true
+end
+row.kind,row.note,row.remote_id="highlight","","b1"
+item.miu_annotation_anchor="independent"
+replay({},20,{})
+assert(not removed and stored==2,"a missing mark list must preserve the mark")
+replay(nil,21,nil,{})
+assert(removed and stored==3 and #plugin.ui.annotation.annotations==0,"a cloud-deleted mark must leave KOReader")
+removed=false
+row.kind,row.note,row.remote_id="thought","Phone","r1"
+item.note,item.miu_annotation_anchor=row.note,"direct"
+plugin.ui.annotation.annotations={item}
+replay({},22,{})
+assert(removed and stored==4 and #plugin.ui.annotation.annotations==0 and held==1,
+    "a directly created thought must not leave its underline behind")
 print("Personal-first popup, old- and incomplete-snapshot fences, saved phone changes, and draft protection passed")
