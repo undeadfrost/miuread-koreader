@@ -467,7 +467,7 @@ function Sync:record()
         -- EPUB relinking or metadata recovery may have added this exact path
         -- since the first check. A cheap library lookup avoids a deep EPUB
         -- scan on every menu interaction.
-        local book,record,variant=self.store:file_record_fast(path,false)
+        local book,record,variant=self.store:file_record_fast(path,false,true)
         local current=self:_usable_record(book,record,variant,path)
         if current then
             self.record_checked_path=nil
@@ -479,7 +479,7 @@ function Sync:record()
         return nil
     end
     local finder=type(self.store.file_record_fast)=="function" and self.store.file_record_fast or self.store.file_record
-    local book,record,variant=finder(self.store,path,true)
+    local book,record,variant=finder(self.store,path,true,true)
     local current=self:_usable_record(book,record,variant,path)
     if current then self.current=current; return current end
 end
@@ -488,6 +488,9 @@ function Sync:_read_report_allowed(record)
     record=record or self:record()
     local row=record and record.record or nil
     if type(row)~="table" then return false end
+    if row.document_format=="pdf" then
+        return require("miuread.eink_pdf").time_version(record)~=nil
+    end
     -- beta.13: range/standalone EPUBs may report READING TIME safely because
     -- automatic time reports repeat an already confirmed cloud chapter/co and
     -- never send the local partial-document percentage. Older downloads wrote
@@ -4614,7 +4617,10 @@ function Sync:start(reason)
         self.state="stopped"
         self.last_stage="当前文件未启用阅读时间同步"
         logger.info("[MiuRead][ReadReport] disabled by file metadata",
-            "book=",tostring(record.book and record.book.book_id or ""))
+            "book=",tostring(record.book and record.book.book_id or ""),
+            "format=",tostring(record.record and record.record.document_format or ""),
+            "pdf_version=",tostring(record.record and record.record.pdf_book_version or ""),
+            "content_mode=",tostring(record.record and record.record.eink_content_mode or ""))
         return false,"当前文件未启用阅读时间同步"
     end
     if self.suspended then return false,"设备已休眠" end
@@ -4852,13 +4858,13 @@ function Sync:_resolve_reader_record(generation,attempt)
         return
     end
     local started,err=self.identity_async:run("epub-identity",function()
-        return self.store:epub_identity(path)
+        return self.store:epub_identity(path,true)
     end,function(result)
         if generation~=self.record_generation or self:_document_path()~=path then return end
         local meta=result and result.ok and result.value or nil
         local book,record,variant
-        if type(meta)=="table" and type(self.store.file_record_from_identity)=="function" then
-            book,record,variant=self.store:file_record_from_identity(path,meta,true)
+        if type(meta)=="table" and tostring(meta.book_id or "")~="" then
+            book,record,variant=self.store:recover_miuread_file(path,true,meta)
         end
         local resolved=self:_usable_record(book,record,variant,path)
         if resolved then

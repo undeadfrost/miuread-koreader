@@ -261,6 +261,32 @@ local leg_book=store:identify_file(ordinary_epub,false)
 assert(leg_book and leg_book.book_id=="legacy_book","identify_file failed to match legacy library book by title")
 assert(popen_calls==0,"identify_file on stored OPF spawned unzip subprocess")
 
+-- A reader session must use the installed path or embedded identity, not the
+-- same basename in a different library folder.
+local uploaded_id="CB_testUploadedBook123"
+local downloaded=TMP.."/uploaded.epub"
+Epub.build(downloaded,{bookId=uploaded_id,title="Same name"},{{uid="1",title="Chapter",body="<p>Cloud source</p>"}},
+    nil,{},nil,{book_id=uploaded_id,variant="clean",eink_content_mode="eink-offline",
+        chapters={{uid="1"}},read_report_enabled=true})
+local uploaded,downloaded_record=store:recover_miuread_file(downloaded,true)
+assert(uploaded.book_id==uploaded_id and downloaded_record.read_report_enabled==true)
+local local_folder=TMP.."/local"
+local local_same_name=local_folder.."/uploaded.epub"
+local file=assert(io.open(ordinary_epub,"rb"))
+local ordinary_bytes=file:read("*a");file:close()
+os.execute("mkdir -p "..string.format("%q",local_folder))
+file=assert(io.open(local_same_name,"wb"))
+file:write(ordinary_bytes);file:close()
+assert(store:file_record_fast(local_same_name,false).book_id==uploaded_id,"fixture must hit the old basename fallback")
+assert(store:file_record_fast(local_same_name,true,true)==nil,"same-name local EPUB entered the sync path")
+assert(store:recover_miuread_file(local_same_name,true)==nil,"local EPUB without embedded identity was relinked")
+assert(store:file_record_fast(downloaded,false,true).book_id==uploaded_id)
+local moved=local_folder.."/renamed-upload.epub"
+assert(os.rename(downloaded,moved))
+local moved_book,moved_record,_,reason=store:recover_miuread_file(moved,true)
+assert(moved_book.book_id==uploaded_id and moved_record.file==moved and reason=="embedded_book_id")
+assert(store:file_record_fast(moved,false,true).book_id==uploaded_id)
+
 -- Test 3: Non-ZIP synthetic .epub file still works via fallback
 local synthetic_epub=TMP.."/synthetic_nonzip.epub"
 local sf=assert(io.open(synthetic_epub,"wb"))

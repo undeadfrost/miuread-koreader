@@ -4,6 +4,84 @@ local bit = require("bit")
 local Codec = require("miuread.codec")
 local M = {}
 
+local decrypt_ecb,openssl_declared
+
+local function openssl_ecb(ffi,lib)
+    local new,free,init,padding,update,finish,cipher=lib.EVP_CIPHER_CTX_new,lib.EVP_CIPHER_CTX_free,
+        lib.EVP_DecryptInit_ex,lib.EVP_CIPHER_CTX_set_padding,lib.EVP_DecryptUpdate,
+        lib.EVP_DecryptFinal_ex,lib.EVP_aes_128_ecb
+    return function(input,key)
+        local ctx=new()
+        if ctx==nil then return nil end
+        local output=ffi.new("unsigned char[?]",#input+16)
+        local length,tail=ffi.new("int[1]"),ffi.new("int[1]")
+        local ok=init(ctx,cipher(),nil,key,nil)==1 and padding(ctx,0)==1
+            and update(ctx,output,length,input,#input)==1
+            and finish(ctx,output+length[0],tail)==1
+        free(ctx)
+        if ok and length[0]+tail[0]==#input then return ffi.string(output,#input) end
+    end
+end
+
+function M.check_available()
+    if decrypt_ecb then return true end
+    local ffi=require("ffi")
+    local logger=require("logger")
+    local zero=string.rep("\0",16)
+    local ciphertext=string.char(0x66,0xe9,0x4b,0xd4,0xef,0x8a,0x2c,0x3b,
+        0x88,0x4c,0xfa,0x59,0xca,0x34,0x2b,0x2e)
+    local function verify(candidate,backend)
+        local ok,value=pcall(candidate,ciphertext,zero)
+        if not ok or value~=zero then return false end
+        decrypt_ecb=candidate
+        logger.info("[MiuRead][DownloadCrypto] ready backend=",backend)
+        return true
+    end
+
+    local loaded,crypto=pcall(require,"ffi/crypto")
+    local issue=loaded and "wrapper_symbols" or "wrapper_load"
+    if loaded and type(crypto)=="table" and type(crypto.evp_decrypt)=="function"
+        and type(crypto.get_aes_ecb_cipher)=="function" then
+        if verify(function(input,key)
+            local output,length=crypto.evp_decrypt(crypto.get_aes_ecb_cipher(16),input,key)
+            if output and tonumber(length)==#input then return ffi.string(output,length) end
+        end,"koreader") then return true end
+        issue="wrapper_selftest"
+    end
+
+    if not openssl_declared then
+        ffi.cdef[[
+        typedef struct evp_cipher_ctx_st EVP_CIPHER_CTX;
+        typedef struct evp_cipher_st EVP_CIPHER;
+        typedef struct engine_st ENGINE;
+        EVP_CIPHER_CTX *EVP_CIPHER_CTX_new(void);
+        void EVP_CIPHER_CTX_free(EVP_CIPHER_CTX *ctx);
+        const EVP_CIPHER *EVP_aes_128_ecb(void);
+        int EVP_DecryptInit_ex(EVP_CIPHER_CTX *, const EVP_CIPHER *, ENGINE *, const unsigned char *, const unsigned char *);
+        int EVP_CIPHER_CTX_set_padding(EVP_CIPHER_CTX *, int);
+        int EVP_DecryptUpdate(EVP_CIPHER_CTX *, unsigned char *, int *, const unsigned char *, int);
+        int EVP_DecryptFinal_ex(EVP_CIPHER_CTX *, unsigned char *, int *);
+        ]]
+        openssl_declared=true
+    end
+    local library_loaded,symbols_found=false,false
+    for _,name in ipairs({"libs/libcrypto.so.1.1","libs/libcrypto.so.3","libs/libcrypto.so.57",
+        "libcrypto.so.1.1","libcrypto.so.3","crypto"}) do
+        local ok,lib=pcall(ffi.load,name)
+        if ok then
+            library_loaded=true
+            local found,candidate=pcall(openssl_ecb,ffi,lib)
+            if found then
+                symbols_found=true
+                if verify(candidate,name) then return true end
+            end
+        end
+    end
+    local reason=symbols_found and "selftest" or (library_loaded and "symbols" or "library_load")
+    logger.warn("[MiuRead][DownloadCrypto] unavailable wrapper=",issue,"openssl=",reason)
+    return nil,"E-Ink 解密组件不可用（"..issue.."/"..reason.."） native_stage=decode"
+end
+
 function M.password(envelope, vid)
     vid = tostring(vid or "")
     if not vid:match("^%d+$") then error("E-Ink 账号标识无效") end
@@ -17,14 +95,10 @@ function M.password(envelope, vid)
     -- then takes bytes 1..16 as key and 17..32 as IV. Its Java AES path
     -- does NOT call the phone client's nativeDecryptHeaderKey remap table.
     local material = vid:rep(math.ceil(32/#vid)):sub(1,32)
-    local ffi = require("ffi")
-    local available,crypto = pcall(require,"ffi/crypto")
-    if not available or type(crypto)~="table" or type(crypto.evp_decrypt)~="function" or type(crypto.get_aes_ecb_cipher)~="function" then
-        error("E-Ink 解密组件不可用",0)
-    end
-    local output, length = crypto.evp_decrypt(crypto.get_aes_ecb_cipher(16), input, material:sub(1,16))
-    if not output or tonumber(length) ~= #input then error("E-Ink 下载密钥解码失败") end
-    output = ffi.string(output, length)
+    local available,reason=M.check_available()
+    if not available then error(reason,0) end
+    local output=decrypt_ecb(input,material:sub(1,16))
+    if not output or #output~=#input then error("E-Ink 下载密钥解码失败") end
     local plain, previous = {}, material:sub(17)
     for offset = 1, #input, 16 do
         for i = 0, 15 do plain[#plain+1] = string.char(bit.bxor(output:byte(offset+i), previous:byte(i+1))) end

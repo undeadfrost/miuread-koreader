@@ -76,6 +76,7 @@ end
 local function notice_text(stack, value)
     value=unescape(value):gsub("\r\n","\n"):gsub("\r","\n")
     local node=stack[#stack]
+    if node and node.chinese_plain then node.chinese_plain=node.chinese_plain..value end
     if node and node.dom_parts and value~="" then
         local last=node.dom_parts[#node.dom_parts]
         if type(last)=="table" then last.text=last.text..value
@@ -85,7 +86,7 @@ local function notice_text(stack, value)
     if text=="" then return end
     local font=node and node.font_rem or false
     for _, ancestor in ipairs(stack) do
-        if ancestor.translation then ancestor.readable = true end
+        if ancestor.translation or ancestor.simplified or ancestor.traditional then ancestor.readable = true end
         if ancestor.font_counts then
             ancestor.font_counts[font]=(ancestor.font_counts[font] or 0)+#text
             ancestor.font_text_bytes=ancestor.font_text_bytes+#text
@@ -104,6 +105,20 @@ local function finish_node(node)
     if node.parent and node.parent.dom_parts then
         node.parent.dom_parts[#node.parent.dom_parts+1]=node.signature
     end
+end
+
+-- Plain paired blocks can keep the same text-node offset only when their
+-- character boundaries and whitespace layout agree. Complex markup falls
+-- back to the paired paragraph.
+local function chinese_offset_limit(source,alternate)
+    if not source or not alternate then return nil end
+    if source:find("[\240-\255]") or alternate:find("[\240-\255]") then return nil end
+    if source:find("&[%w#]+;") or alternate:find("&[%w#]+;") then return nil end
+    local function shape(text)
+        return (text:gsub("[\128-\191]",""):gsub("[^%s]","x"))
+    end
+    local original=shape(source)
+    if original==shape(alternate) then return #original end
 end
 
 function M.normalize_mode(mode)
@@ -128,10 +143,11 @@ end
 -- never retains copies of the source markup for nested original nodes.
 function M.analyze(html, chapter_uid, fragment_index, collect_positions)
     html = tostring(html or "")
-    local out = {blocks=0, pairs={}, typography={}, tags={}, recoveries=0,
+    local out = {blocks=0, pairs={}, chinese_pairs={}, typography={}, tags={}, recoveries=0,
         chapter_uid=tostring(chapter_uid or ""), fragment_index=fragment_index or 1}
     if collect_positions then out.original_nodes={} end
-    local stack, ids, pending, translated_nodes, font_pending = {}, {}, {}, {}, {}
+    local stack, ids, pending, translated_nodes, font_pending, chinese_pending = {}, {}, {}, {}, {}, {}
+    local chinese_originals,chinese_alternates=0,0
     local cursor, body = 1, nil
     while true do
         local start_at = html:find("<", cursor, true)
@@ -189,6 +205,7 @@ function M.analyze(html, chapter_uid, fragment_index, collect_positions)
                     end
                 else
                     local parent = stack[#stack]
+                    if parent then parent.chinese_plain=nil end
                     local is_body = name == "body"
                     local in_body = is_body or (parent and parent.in_body) or false
                     local node = {name=name, parent=parent, in_body=in_body, counts={}}
@@ -208,20 +225,35 @@ function M.analyze(html, chapter_uid, fragment_index, collect_positions)
                     end
                     if in_body then
                         node.id = attribute(raw, "id")
-                        node.translation = has_class(attribute(raw, "class"), "wr-translation")
-                        node.in_translation = node.translation or (parent and parent.in_translation) or false
+                        local classes=attribute(raw,"class")
+                        node.translation=has_class(classes,"wr-translation")
+                        node.simplified=has_class(classes,"wr-simplified")
+                        node.traditional=has_class(classes,"wr-traditional")
+                        if not collect_positions and (node.simplified or node.traditional) then
+                            node.chinese_plain=""
+                        end
+                        node.in_foreign_translation=node.translation or (parent and parent.in_foreign_translation) or false
+                        node.in_translation=node.translation or node.simplified or (parent and parent.in_translation) or false
+                        if node.traditional then chinese_originals=chinese_originals+1 end
+                        if node.simplified then chinese_alternates=chinese_alternates+1 end
+                        local previous=parent and parent.last_child
+                        if not collect_positions and node.simplified and not node.translation and not node.traditional
+                            and parent and not parent.in_translation and previous and previous.traditional
+                            and not previous.in_translation and previous.name==name and previous.path and node.path then
+                            chinese_pending[#chinese_pending+1]={tag=name,original_path=previous.path,translation_path=node.path,
+                                source=previous,node=node}
+                        end
                         if not collect_positions then
                             node.font_rem=inline_font_rem(attribute(raw,"style"),parent and parent.font_rem)
                             if not node.in_translation then node.font_counts={}; node.font_text_bytes=0 end
                         end
-                        if collect_positions and node.path and not node.in_translation then
+                        if collect_positions and node.path and not node.in_foreign_translation then
                             out.original_nodes[#out.original_nodes+1]=node
                         end
                         if node.id then ids[node.id] = (ids[node.id] or 0) + 1 end
                         if node.translation and not (parent and parent.in_translation) then
                             translated_nodes[#translated_nodes+1] = node
                             out.tags[name] = true
-                            local previous = parent and parent.last_child
                             if not collect_positions and previous and not previous.in_translation and not previous.has_translation
                                 and previous.name==name then
                                 font_pending[#font_pending+1]={source=previous,node=node,tag=name,
@@ -252,6 +284,16 @@ function M.analyze(html, chapter_uid, fragment_index, collect_positions)
         end
     end
     if #stack > 0 or not body then return nil, "incomplete_document" end
+    for _,pair in ipairs(chinese_pending) do
+        if pair.source.readable and pair.node.readable then
+            pair.offset_limit=chinese_offset_limit(pair.source.chinese_plain,pair.node.chinese_plain)
+            pair.source=nil
+            pair.node=nil
+            out.chinese_pairs[#out.chinese_pairs+1]=pair
+        end
+    end
+    local chinese_count=#out.chinese_pairs
+    out.chinese_complete=chinese_count>0 and chinese_count==chinese_originals and chinese_count==chinese_alternates
     for _, node in ipairs(translated_nodes) do if node.readable then out.blocks = out.blocks + 1 end end
     for _, pair in ipairs(pending) do
         if ids[pair.id] == 2 and pair.node.readable then
@@ -403,25 +445,72 @@ function M.css(profile, mode, font_scale)
     return table.concat(lines, "\n")
 end
 
--- Restore the corresponding paragraph, rather than a page percentage that
--- changes when bilingual text doubles the number of pages. Text offsets in
--- two different languages cannot be copied; use the paired block's start.
-function M.remap_xpointer(profile, xp, mode)
-    if type(xp) ~= "string" or mode == "bilingual" then return nil end
+function M.has_chinese_pair(profile,uid)
+    if not uid or uid=="" then return false end
+    for _,chapter in ipairs(profile and profile.chapters or {}) do
+        if chapter.chapter_uid==uid and #(chapter.chinese_pairs or {})>0 then return true end
+    end
+    return false
+end
+
+function M.chinese_css(profile,simplified)
+    if not profile then return nil end
+    local lines={}
+    for _,chapter in ipairs(profile.chapters or {}) do
+        if chapter.chapter_uid and chapter.chapter_uid~="" and #(chapter.chinese_pairs or {})>0 then
+            local scope="body[data-miuread-chapter="..css_quote(chapter.chapter_uid).."] "
+            lines[#lines+1]=scope..".wr-simplified { display: none !important; }"
+            if simplified and chapter.chinese_complete then
+                lines[#lines+1]=scope..".wr-traditional { display: none !important; }"
+                local types={}
+                for _,pair in ipairs(chapter.chinese_pairs) do types[pair.tag]=true end
+                local tags={}
+                for tag in pairs(types) do tags[#tags+1]=tag end
+                table.sort(tags)
+                for _,tag in ipairs(tags) do
+                    lines[#lines+1]=scope..tag..".wr-simplified { display: "..display(tag).." !important; }"
+                end
+            elseif simplified then
+                for _,pair in ipairs(chapter.chinese_pairs) do
+                    lines[#lines+1]=block_selector(scope,pair,false)..".wr-traditional { display: none !important; }"
+                    lines[#lines+1]=block_selector(scope,pair,true)..".wr-simplified { display: "..display(pair.tag).." !important; }"
+                end
+            end
+        end
+    end
+    return #lines>0 and table.concat(lines,"\n") or nil
+end
+
+-- Return the paired block start. Different text may have different offsets.
+local function remap_pairs(profile,xp,alternate,key)
+    if type(xp)~="string" then return nil end
     local fragment, tail = xp:match("/DocFragment%[(%d+)%](/body.*)")
     if not fragment then return nil end
     local normalized = normalize_path(tail)
     for _, chapter in ipairs(profile.chapters or {}) do
         if chapter.fragment_index == tonumber(fragment) then
-            for _, pair in ipairs(chapter.pairs) do
-                local from = mode == "translation" and pair.original_path or pair.translation_path
-                local to = mode == "translation" and pair.translation_path or pair.original_path
-                if normalized:sub(1, #from) == from and (normalized:sub(#from+1, #from+1) == "/" or normalized == from) then
-                    return "/body/DocFragment["..fragment.."]"..to
+            for _, pair in ipairs(chapter[key] or {}) do
+                local from = alternate and pair.original_path or pair.translation_path
+                local to = alternate and pair.translation_path or pair.original_path
+                local suffix=normalized:sub(#from+1)
+                if normalized:sub(1,#from)==from and (suffix=="" or suffix:sub(1,1)=="/" or suffix:match("^%.%d+$")) then
+                    local target="/body/DocFragment["..fragment.."]"..to
+                    local offset=pair.offset_limit and tonumber(
+                        suffix:match("^/text%(%)%.(%d+)$") or suffix:match("^/text%(%)%[1%]%.(%d+)$"))
+                    if offset and offset<=pair.offset_limit then return target..suffix,target end
+                    return target
                 end
             end
         end
     end
+end
+
+function M.remap_xpointer(profile,xp,mode)
+    if mode~="bilingual" then return remap_pairs(profile,xp,mode=="translation","pairs") end
+end
+
+function M.remap_chinese_xpointer(profile,xp,simplified)
+    return remap_pairs(profile,xp,simplified,"chinese_pairs")
 end
 
 -- Rebase only native position fields. Notes, dates, text offsets and the
@@ -546,11 +635,13 @@ end
 
 function M.inspect(path)
     local profile = {blocks=0, pairs=0, chapters={}, separable=true,recoveries=0}
+    local chinese_pairs=0
     local ok, meta = require("miuread.epub_installer").visit_chapter_text(path, function(html, index, chapter)
         local uid=chapter.uid or chapter.chapterUid or index
         local result,err
         local body_start=html:find("<[bB][oO][dD][yY][%s>]")
-        if body_start and not html:find("wr-translation",body_start,true) then
+        if body_start and not html:find("wr-translation",body_start,true)
+            and not html:find("wr-simplified",body_start,true) then
             -- Original-only chapters need no pairing or CSS changes. Older
             -- imported HTML may be readable by CRE without balanced XML tags;
             -- it must not prevent inspecting translations in another chapter.
@@ -563,8 +654,9 @@ function M.inspect(path)
         profile.chapters[#profile.chapters+1] = result
         profile.blocks = profile.blocks + result.blocks
         profile.pairs = profile.pairs + #result.pairs
+        chinese_pairs=chinese_pairs+#(result.chinese_pairs or {})
         profile.recoveries=profile.recoveries+(result.recoveries or 0)
-        if profile.pairs > 20000 then return nil, "too_many_translation_blocks" end
+        if profile.pairs+chinese_pairs>20000 then return nil, "too_many_translation_blocks" end
         if result.blocks > 0 and not result.separable then profile.separable = false end
         return true
     end)
@@ -574,6 +666,53 @@ function M.inspect(path)
     profile.book_id = book_id
     profile.separable = profile.separable and profile.blocks > 0
     return profile
+end
+
+function M.chinese_fingerprint(path,attrs)
+    if not attrs or not attrs.size then return nil end
+    return table.concat({path,attrs.size,attrs.modification or "",attrs.change or "",attrs.ino or ""},"\n")
+end
+
+function M.read_chinese_profile(file,fingerprint)
+    if not file then return nil end
+    local raw=require("miuread.util").read_file(file,true)
+    if not raw then return nil end
+    local ok,row=pcall(require("miuread.json").decode,raw)
+    if not ok or type(row)~="table" or row.version~=1 or row.fingerprint~=fingerprint then return nil end
+    local profile=row.profile
+    if type(profile)~="table" or type(profile.chapters)~="table"
+        or (profile.original_translation_css~=nil and type(profile.original_translation_css)~="string") then return nil end
+    for _,chapter in ipairs(profile.chapters) do
+        if type(chapter)~="table" or type(chapter.chapter_uid)~="string"
+            or type(chapter.fragment_index)~="number" or type(chapter.chinese_pairs)~="table" then return nil end
+        for _,pair in ipairs(chapter.chinese_pairs) do
+            if type(pair)~="table" or type(pair.tag)~="string" or type(pair.original_path)~="string"
+                or type(pair.translation_path)~="string"
+                or (pair.offset_limit~=nil and type(pair.offset_limit)~="number") then return nil end
+        end
+    end
+    return profile
+end
+
+function M.prepare_chinese_profile(path,file,fingerprint)
+    local profile=M.inspect(path)
+    local chinese={chapters={}}
+    if not profile then return chinese end
+    chinese.original_translation_css=M.css(profile,"original")
+    for _,chapter in ipairs(profile.chapters) do
+        if #(chapter.chinese_pairs or {})>0 then
+            chinese.chapters[#chinese.chapters+1]={chapter_uid=chapter.chapter_uid,
+                fragment_index=chapter.fragment_index,chinese_complete=chapter.chinese_complete,
+                chinese_pairs=chapter.chinese_pairs}
+        end
+    end
+    local attrs=require("libs/libkoreader-lfs").attributes(path)
+    if M.chinese_fingerprint(path,attrs)~=fingerprint then error("EPUB changed during inspection",0) end
+    if file then
+        local encoded=require("miuread.json").encode({version=1,fingerprint=fingerprint,profile=chinese})
+        require("miuread.util").atomic_write(file,encoded,true)
+    end
+    return chinese
 end
 
 return M

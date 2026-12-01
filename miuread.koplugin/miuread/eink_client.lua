@@ -321,6 +321,10 @@ function M:download(book,chapter,path,opt)
         if not offline then error("微信读书未确认本章在线阅读权限",0) end
         error("微信读书未确认本章离线下载权限",0)
     end
+    if format=="epub" then
+        local ready,reason=require("miuread.eink_crypto").check_available()
+        if not ready then error(reason,0) end
+    end
     local resource_key=self:cache_key(id)..":"..version..(opt.eink_only and ":eink-only" or "")
     local chapters=format=="epub" and (opt.force_shared_images or not self.resources[resource_key])
         and uid~="0" and ("0,"..uid) or uid
@@ -563,9 +567,17 @@ function M:book_on_shelf(id)
     if type(present)~="boolean" then error("E-Ink 书架状态无法确认",0) end
     return present
 end
-function M:search(keyword,offset,count)
-    return array(self:request("GET","/store/search",{keyword=tostring(keyword or ""),scope=10,
-        maxIdx=offset or 0,count=count or 30},"search"),"books","search")
+function M:search(keyword,offset,count,scope)
+    local selected=tonumber(scope) or 10
+    if selected~=0 and selected~=10 and selected~=16 then error("E-Ink 搜索分组无效",0) end
+    local value=self:request("GET","/store/search",{keyword=tostring(keyword or ""),scope=selected,
+        maxIdx=offset or 0,count=count or 30},"search")
+    if scope~=nil then
+        for _,field in ipairs({"books","results","updated","data"}) do
+            if type(value[field])=="table" and not Json.is_null(value[field]) then return value end
+        end
+    end
+    return array(value,"books","search")
 end
 function M:recent_books()
     return require("miuread.bookstore_data").recent_books(

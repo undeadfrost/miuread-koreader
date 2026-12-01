@@ -35,6 +35,7 @@ package.loaded["miuread.util"]={
 package.loaded["logger"]={warn=function() end,info=function() end}
 local encoded={}
 package.loaded["miuread.json"]={
+    is_null=function() return false end,
     encode=function(value) encoded[#encoded+1]=value; return tostring(#encoded) end,
     decode=function(key) return assert(encoded[tonumber(key)]) end,
 }
@@ -77,6 +78,11 @@ package.loaded["miuread.eink_archive"]={
     MAX_ARCHIVE_BYTES=32*1024*1024,
     read=function() return chapter_xhtml,"p { margin: 0; }",{} end,
 }
+local crypto_ready=true
+package.loaded["miuread.eink_crypto"]={check_available=function()
+    if crypto_ready then return true end
+    return nil,"E-Ink 解密组件不可用（fixture） native_stage=decode"
+end}
 local requests,downloaded,info_requests={},0,0
 local download_error
 local book_info={bookId="sample",version=4,paid=1}
@@ -91,6 +97,18 @@ local http={
 }
 local store={temp_dir=root,auth=function() return {login_session_id="s",account={vid="fixture"}} end}
 local Native=require("miuread.eink_client")
+local search_calls={}
+local search_native=Native.new(http,store)
+function search_native:request(method,path,parameters)
+    assert(method=="GET" and path=="/store/search" and parameters.keyword=="Fixture")
+    search_calls[#search_calls+1]=parameters.scope
+    if parameters.scope==10 then return {books={}} end
+    return {results={{scope=16,books={{bookId="WEB_123"}}}}}
+end
+assert(search_native:search("Fixture").books)
+assert(search_native:search("Fixture",0,40,0).results[1].scope==16)
+assert(search_native:search("Fixture",0,40,16).results[1].books[1].bookId=="WEB_123")
+assert(table.concat(search_calls,",")=="10,0,16")
 local native=Native.new(http,store)
 function native:catalog(id) assert(id=="sample"); return catalog end
 function native:request(method,path,parameters)
@@ -101,6 +119,12 @@ end
 local _,_,_,meta=native:download(book,chapter,root.."/unused",{})
 assert(meta.tar==chapter.tar and meta.version=="4" and info_requests==1)
 assert(requests[1].url:find("offline=1",1,true) and requests[1].url:find("stopAutoPayWhenBNE=1",1,true))
+crypto_ready=false
+local issued=downloaded
+local decrypt_ok,decrypt_error=pcall(native.download,native,book,chapter,root.."/unused",{})
+assert(not decrypt_ok and tostring(decrypt_error):find("native_stage=decode",1,true))
+assert(downloaded==issued,"missing device crypto must stop before downloading the chapter package")
+crypto_ready=true
 native:download(book,chapter,root.."/unused",{read_online=true})
 assert(requests[2].url:find("offline=0",1,true) and info_requests==1)
 local rejected=downloaded

@@ -8,6 +8,23 @@ function Pdf.is_book(book)
         or tonumber(details.type or details.book_type or book.type or book.book_type)==11
 end
 
+-- Use the version bound to the installed E-Ink file. A staged replacement
+-- describes the next PDF, so its version cannot label time spent in this one.
+function Pdf.time_version(record)
+    local row=record and record.record
+    local book=record and record.book
+    if not (row and book) or row.document_format~="pdf" or row.complete~=true
+        or row.pending_install==true or row.pending_file then return nil end
+    if row.eink_content_mode~="eink-offline" and row.eink_content_mode~="eink-online" then return nil end
+    local id=tostring(book.book_id or book.bookId or "")
+    if id=="" or tostring(row.book_id or row.bookId or "")~=id
+        or not row.file or row.file~=record.path then return nil end
+    local version=tonumber(row.pdf_book_version)
+    -- The original PDF route records zero when book/info has no version.
+    -- Zero is valid only for an exact, installed E-Ink PDF record.
+    if version and version>=0 and version<=2147483647 and version%1==0 then return version end
+end
+
 function Pdf.progress(response,id)
     local row=type(response)=="table" and response.book
     if row==nil then return nil,"pdf_progress_missing" end

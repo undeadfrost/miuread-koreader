@@ -49,6 +49,7 @@ function Locator.chapterBounds(ui,record,uid,target)
     local entry=type(record)=="table" and record or {}
     if entry.local_document==true and type(entry.local_bounds)=="table" then
         local local_bounds=entry.local_bounds
+        if local_bounds.single then return {single=true},nil end
         if valid(document,local_bounds.start)
             and (local_bounds.ending==nil or valid(document,local_bounds.ending)) then
             return {start=local_bounds.start,ending=local_bounds.ending},nil
@@ -172,9 +173,10 @@ function Locator.find(document,quote,bounds)
     for _,hit in ipairs(results) do
         local start,ending=hit.start,hit["end"]
         if valid(document,start) and valid(document,ending) and in_bounds(document,start,ending,bounds) then
-            local read_ok,actual=pcall(document.getTextFromXPointers,document,start,ending)
+            local read_ok,actual=pcall(document.getTextFromXPointers,document,start,ending,false)
+            if type(actual)=="table" then actual=actual.text or actual[1] end
             if type(document.clearSelection)=="function" then pcall(document.clearSelection,document) end
-            if read_ok and compact(actual)==normalized then
+            if read_ok and type(actual)=="string" and compact(actual)==normalized then
                 if found then return nil,"ambiguous_quote" end
                 found={start=start,ending=ending}
             end
@@ -356,7 +358,9 @@ function Locator.resolve(store,reader,ui,book_id,uid,record,groups,marks,on_grou
     end
     -- Offline only. Missing source is not a reason to trigger a network request.
     local native
+    local reference=type(record)=="table" and record.reference==true
     for _,group in ipairs(groups or {}) do
+        if reference then break end
         if group.mark_only then
             local CommentSource=require("miuread.eink_comment_source")
             native=CommentSource.for_document(store,book_id,uid,path)
@@ -370,7 +374,7 @@ function Locator.resolve(store,reader,ui,book_id,uid,record,groups,marks,on_grou
             break
         end
     end
-    local raw=not native and Source.readCachedChapter(store,book_id,uid) or nil
+    local raw=not reference and not native and Source.readCachedChapter(store,book_id,uid) or nil
     local raw_map=raw and Coord.build(raw) or nil
     local locations
     if type(record)=="table" and record.local_document==true then

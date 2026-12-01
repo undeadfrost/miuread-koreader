@@ -143,6 +143,11 @@ function LocalAnnotationDatabase.annotation_kind(item)
     return "bookmark"
 end
 
+function LocalAnnotationDatabase.presentation_kind(item)
+    local kind=LocalAnnotationDatabase.annotation_kind(item)
+    return kind=="highlight" and item.drawer=="underscore" and "underline" or kind
+end
+
 local function stable_id(book_id, item, kind)
     for _, key in ipairs({"id", "uuid", "annotation_id", "annotationId"}) do
         local value = scalar(item[key])
@@ -173,6 +178,7 @@ local function compact(book_id, item, source_path, resolver)
     if type(item) ~= "table" then return nil end
     local kind = LocalAnnotationDatabase.annotation_kind(item)
     if not kind then return nil end
+    if kind=="highlight" and item.miu_annotation_anchor=="direct" then return nil end
     local resolved = {}
     if type(resolver) == "function" then
         local ok, value = pcall(resolver, item, kind)
@@ -187,6 +193,7 @@ local function compact(book_id, item, source_path, resolver)
     local item_text = scalar(item.text or item.notes)
     local selected = tostring(resolved.selected_text or "")
     if selected == "" and kind ~= "bookmark" then selected = item_text end
+    local remote=type(item.miu_cloud_annotation)=="table" and item.miu_cloud_annotation or {}
     return {
         local_id = stable_id(book_id, item, kind),
         book_id = tostring(book_id or ""),
@@ -206,6 +213,7 @@ local function compact(book_id, item, source_path, resolver)
         source_path = tostring(source_path or ""),
         chapter_uid = tostring(resolved.chapter_uid or resolved.uid or ""),
         chapter_idx = tonumber(resolved.chapter_idx or resolved.index),
+        remote=remote.book_id==book_id and remote or nil,
     }
 end
 
@@ -254,12 +262,23 @@ function LocalAnnotationDatabase.snapshot(store, book_id, annotations, source_pa
                        anchor_text = CASE WHEN ? <> '' THEN ? ELSE anchor_text END,
                        sync_state = CASE WHEN sync_state = 'synced' AND remote_id <> ''
                            AND (sync_kind = 'thought' OR (sync_kind = '' AND kind = 'thought'))
-                           AND ? = 'thought' AND note <> ? THEN 'local_only' ELSE sync_state END,
+                           AND ? = 'thought' AND note <> ? THEN 'local_only'
+                           WHEN sync_state = 'locate_failed' AND remote_id = ''
+                           AND last_error = 'eink_source_selection_ambiguous'
+                           AND context_before = '' AND context_after = '' AND (? <> '' OR ? <> '') THEN 'local_only'
+                           WHEN sync_state = 'coord_failed' AND remote_id = ''
+                           AND last_error = 'eink_coordinate_basis_missing'
+                           AND coord_source = 'eink_chapter_source_range' AND coord_version < 4 THEN 'local_only'
+                           ELSE sync_state END,
                        note = ?, datetime = ?, drawer = ?, source_path = ?,
                        chapter_uid = CASE WHEN ? <> '' THEN ? ELSE chapter_uid END,
                        chapter_idx = COALESCE(?, chapter_idx),
                        present = 1, updated_at = ?
                  WHERE local_id = ?
+            ]])
+            local attach = conn:prepare([[
+                UPDATE local_annotations SET remote_id=?, range_key=?, chapter_uid=?, book_version=?, sync_state='synced'
+                WHERE local_id=? AND sync_state='local_only' AND remote_id=''
             ]])
 
             local count = 0
@@ -281,16 +300,23 @@ function LocalAnnotationDatabase.snapshot(store, book_id, annotations, source_pa
                         row.context_before, row.context_before,
                         row.context_after, row.context_after,
                         row.anchor_text, row.anchor_text,
-                        row.kind, row.note, row.note, row.datetime, row.drawer, row.source_path,
+                        row.kind, row.note, row.context_before, row.context_after,
+                        row.note, row.datetime, row.drawer, row.source_path,
                         row.chapter_uid, row.chapter_uid, row.chapter_idx,
                         now, row.local_id
                     ):step()
                     update:clearbind():reset()
+                    if row.remote then
+                        attach:bind(row.remote.id,row.remote.range,row.remote.chapter_uid,row.remote.book_version or 0,
+                            row.local_id):step()
+                        attach:clearbind():reset()
+                    end
                     count = count + 1
                 end
             end
             insert:close()
             update:close()
+            attach:close()
 
             -- Records never seen by the server can disappear locally without a tombstone.
             conn:exec([[
@@ -368,14 +394,12 @@ function LocalAnnotationDatabase.list(store, book_id, limit)
     return out
 end
 
-function LocalAnnotationDatabase.thoughts(store,book_id)
+local function annotation_rows(store,book_id,filter)
     if not LocalAnnotationDatabase.exists(store,book_id) then return {} end
     local conn=open(store,book_id,true)
     local ok,rows=xpcall(function()
         local out={}
-        local statement=conn:prepare("SELECT "..SELECT_COLUMNS..[[
-            FROM local_annotations WHERE book_id=? AND (kind='thought' OR sync_kind='thought')
-              AND (present=1 OR sync_state IN ('delete_pending','delete_unknown'))
+        local statement=conn:prepare("SELECT "..SELECT_COLUMNS.." FROM local_annotations WHERE book_id=? AND "..filter..[[
             ORDER BY present ASC, updated_at DESC
         ]])
         statement:bind(tostring(book_id or ""))
@@ -390,6 +414,15 @@ function LocalAnnotationDatabase.thoughts(store,book_id)
     pcall(conn.close,conn)
     if ok then return rows end
     return nil,rows
+end
+
+function LocalAnnotationDatabase.thoughts(store,book_id)
+    return annotation_rows(store,book_id,[[
+        (kind='thought' OR sync_kind='thought') AND (present=1 OR sync_state IN ('delete_pending','delete_unknown'))]])
+end
+
+function LocalAnnotationDatabase.linked(store,book_id)
+    return annotation_rows(store,book_id,"remote_id<>''")
 end
 
 function LocalAnnotationDatabase.pending(store, book_id, limit, options)
@@ -482,7 +515,7 @@ function LocalAnnotationDatabase.mark_state(store, book_id, local_id, state, fie
     return update_state(store, book_id, local_id, state, fields)
 end
 
-function LocalAnnotationDatabase.apply_phone_thought(store,book_id,row,content)
+function LocalAnnotationDatabase.apply_cloud_change(store,book_id,row,content)
     local conn=open(store,book_id,false)
     local ok,changed=xpcall(function()
         local statement=conn:prepare([[
@@ -490,9 +523,10 @@ function LocalAnnotationDatabase.apply_phone_thought(store,book_id,row,content)
                SET note=COALESCE(?,note), synced_note=COALESCE(?,synced_note),
                    present=CASE WHEN ? IS NULL THEN 0 ELSE present END,
                    sync_state=CASE WHEN ? IS NULL THEN 'cloud_removed' ELSE sync_state END
-             WHERE local_id=? AND remote_id=? AND note=? AND kind='thought' AND present=1 AND sync_state='synced'
+             WHERE local_id=? AND remote_id=? AND note=? AND present=1
+               AND (sync_state='synced' OR (? IS NULL AND sync_state='local_only'))
         ]])
-        statement:bind(content,content,content,content,row.local_id,row.remote_id,row.note):step()
+        statement:bind(content,content,content,content,row.local_id,row.remote_id,row.note,content):step()
         statement:close()
         local changes=conn:prepare("SELECT changes()")
         local count=changes:step()

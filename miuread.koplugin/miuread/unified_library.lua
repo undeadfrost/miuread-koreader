@@ -431,6 +431,26 @@ local function external_rows(downloads)
     }
 end
 
+local function collect_local(map, order, rows, files, include_zlibrary)
+    for _, row in ipairs(rows or {}) do
+        if not (row.local_folder==true or row.kind=="folder") then
+            local path=norm_path(row.file or row.local_path)
+            local source=M.managed_source(files,path)
+            if path~="" and (not source or (include_zlibrary and source=="zlibrary")) then
+                put(map,order,decorate(row,{source=source or "local",in_shelf=false,local_available=true}))
+            end
+        end
+    end
+end
+
+function M.local_books(rows,files)
+    local map,order={},{}
+    collect_local(map,order,rows,files,false)
+    local result={}
+    for _,key in ipairs(order) do result[#result+1]=map[key] end
+    return result
+end
+
 function M.build(opts)
     opts = type(opts) == "table" and opts or {}
     local membership = type(opts.membership) == "table" and opts.membership or {}
@@ -498,16 +518,7 @@ function M.build(opts)
         if path~="" then fanqie_dirs[path]=true end
     end
     local files={paths=path_sources,fanqie_dirs=fanqie_dirs}
-    for _, row in ipairs(type(opts.local_rows) == "table" and opts.local_rows or {}) do
-        if not (row.local_folder == true or row.kind == "folder") then
-            local path = norm_path(row.file or row.local_path)
-            local source=M.managed_source(files,path)
-            if not source or source=="zlibrary" then
-                local item=decorate(row,{source=source or "local",in_shelf=false,local_available=true})
-                put(map,order,item)
-            end
-        end
-    end
+    collect_local(map,order,type(opts.local_rows)=="table" and opts.local_rows or {},files,true)
 
     -- An explicitly configured Z-Library download folder is a reliable source
     -- boundary in its own right. Merge its cached scan even when that folder is

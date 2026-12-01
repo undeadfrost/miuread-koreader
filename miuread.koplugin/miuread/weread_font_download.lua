@@ -2,6 +2,7 @@ local U=require("miuread.util")
 local catalog=require("miuread.weread_font_catalog")
 local M={catalog=catalog}
 local FONT_LIMIT=64*1024*1024
+local ARCHIVE_LIMIT=40*1024*1024
 local plugin_directory=debug.getinfo(1,"S").source:sub(2)
     :gsub("\\","/"):match("^(.*)/miuread/weread_font_download%.lua$")
 
@@ -85,6 +86,66 @@ function M.clear_temporary(stem)
     os.remove(stem..".font.part")
 end
 
+local function download_with_curl(url,path)
+    local relative_ca="data/ca-bundle.crt"
+    local koreader_dir=os.getenv("KOREADER_DIR")
+    local ca=koreader_dir and koreader_dir~="" and koreader_dir.."/"..relative_ca or relative_ca
+    if not U.file_exists(ca) then ca=relative_ca end
+    if not U.file_exists(ca) then error("找不到 KOReader 的 HTTPS 证书文件，无法下载字体",0) end
+
+    -- Older KOReader LuaSec validates the chain only when asked and lacks
+    -- hostname verification. curl uses the same CA bundle and checks both.
+    local quote=U.shell_quote
+    local command="curl -q --proto '=https' --fail --silent --show-error"
+        .." --connect-timeout 15 --max-time 120 --max-filesize "..ARCHIVE_LIMIT
+        .." --cacert "..quote(ca)
+        .." --write-out 'MiuRead-HTTP-%{http_code}' -- "..quote(url)
+        .." 2>/dev/null; printf ' MiuRead-exit-%03d' \"$?\""
+    local file=io.open(path,"wb")
+    if not file then error("无法保存字体下载包",0) end
+    local pipe=io.popen(command,"r")
+    if not pipe then file:close();error("无法启动兼容字体下载",0) end
+    -- Only the Lua worker owns the temporary file. Killing it closes the
+    -- pipe, so curl cannot recreate the file after cancellation cleans up.
+    local trailer_size=#"MiuRead-HTTP-200 MiuRead-exit-000"
+    local tail,size,write_error="",0,nil
+    while true do
+        local chunk=pipe:read(65536)
+        if not chunk then break end
+        local buffer=tail..chunk
+        local bytes=#buffer-trailer_size
+        if bytes>0 then
+            size=size+bytes
+            if size>ARCHIVE_LIMIT then write_error="字体下载包过大";break end
+            if not file:write(buffer:sub(1,bytes)) then write_error="无法保存字体下载包";break end
+            tail=buffer:sub(bytes+1)
+        else tail=buffer end
+    end
+    pipe:close()
+    local closed=file:close()
+    if write_error or not closed then error(write_error or "无法保存字体下载包",0) end
+    if tail~="MiuRead-HTTP-200 MiuRead-exit-000" then
+        local status=tail:match("MiuRead%-HTTP%-(%d%d%d)")
+        local code=tail:match("MiuRead%-exit%-(%d%d%d)$")
+        if code=="060" or code=="051" or code=="077" then error("字体服务器的 HTTPS 证书校验失败",0) end
+        if code=="063" then error("字体下载包过大",0) end
+        local detail=status and status~="000" and status~="200" and "HTTP "..status or ("curl "..(code or "无结果"))
+        error("字体下载失败（"..detail.."）",0)
+    end
+    if size<4 then error("字体下载包大小异常",0) end
+end
+
+local function download_archive(http,url,path)
+    local ok,err=pcall(http.download_to_file,http,url,path,{
+        auth=false,require_verified_tls=true,redirects=0,retries=1,
+        timeout={15,120},max_response_bytes=ARCHIVE_LIMIT,integrity_attempts=1,
+    })
+    if ok then return end
+    local reason=tostring(err)
+    if not reason:find("verified HTTPS unavailable",1,true) then error(err,0) end
+    download_with_curl(url,path)
+end
+
 function M.install(http,index,stem)
     local font=catalog[index]
     if not font or index==1 then error("请选择可安装的字体",0) end
@@ -96,8 +157,7 @@ function M.install(http,index,stem)
     local packed,stage=stem..".zip.part",stem..".font.part"
     local ok,err=pcall(function()
         if font.url then
-            http:download_to_file(font.url,packed,{auth=false,require_verified_tls=true,redirects=0,retries=1,
-                timeout={15,120},max_response_bytes=40*1024*1024,integrity_attempts=1})
+            download_archive(http,font.url,packed)
             M.extract_archive(packed,font,stage)
         elseif not plugin_directory or not U.copy_file(plugin_directory.."/resources/weread-reader-serif.otf",stage) then
             error("无法保存内置字体",0)

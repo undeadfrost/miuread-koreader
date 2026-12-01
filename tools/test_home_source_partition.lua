@@ -204,7 +204,7 @@ switches[6].callback()
 assert(toasts==1 and refreshed==before and switches[6].checked_func())
 tab_home.hidden_shelf_tabs.recent=true
 assert(Tabs:_home_reconcile_tab(tab_home) and tab_home.active_section=="device")
-assert(Tabs:_home_build_tabs("device")[1].title=="本地导入")
+assert(Tabs:_home_build_tabs("device")[1].title=="本地书库")
 print("Home shelf tabs can be hidden from the first settings screen and always leave a reachable tab")
 
 -- Shelf taps use the same menu before and after a complete download.

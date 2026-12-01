@@ -721,4 +721,35 @@ function ThoughtDatabase.remove(store, book_id)
     os.remove(path .. "-shm")
 end
 
+function ThoughtDatabase.cached_chapters(store,book_id)
+    if not ThoughtDatabase.exists(store,book_id) then return {} end
+    return SQLiteStore.with_connection(database_path(store,book_id),true,function(conn)
+        local result={}
+        local stmt=conn:prepare("SELECT chapter_uid FROM thought_chapters")
+        for row in function() return stmt:step() end do result[row[1]]=true end
+        stmt:close()
+        return result
+    end)
+end
+
+function ThoughtDatabase.clear_chapter(store,book_id,uid)
+    if not ThoughtDatabase.exists(store,book_id) then return true end
+    return SQLiteStore.with_connection(database_path(store,book_id),false,function(conn)
+        return SQLiteStore.transaction(conn,function()
+            for _,name in ipairs({"thought_range_pages","thought_locations","thought_sync_state",
+                "thought_comments","thought_groups","thought_chapters"}) do
+                local schema=conn:prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?")
+                local exists=schema:bind(name):step()
+                schema:close()
+                if exists then
+                    local stmt=conn:prepare("DELETE FROM "..name.." WHERE chapter_uid=?")
+                    stmt:bind(chapter_key(uid)):step()
+                    stmt:close()
+                end
+            end
+            return true
+        end)
+    end)
+end
+
 return ThoughtDatabase

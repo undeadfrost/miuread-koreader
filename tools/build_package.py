@@ -7,12 +7,13 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "miuread.koplugin"
+OPENCC_EXECUTABLE = "miuread.koplugin/libs/kindlepw2/opencc/opencc"
 REQUIRED = {
     "_meta.lua", "main.lua", "miuread/config.lua", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES",
     "miuread/readtime_controller.lua", "miuread/readtime_outbox.lua", "miuread/readtime_stats.lua",
-    "miuread/readtime_protocol.lua", "miuread/eink_readtime.lua",
+    "miuread/readtime_protocol.lua", "miuread/readtime_signature.lua", "miuread/eink_readtime.lua",
     "miuread/readtime_clock.lua", "miuread/readtime_metadata.lua",
-    "licenses/weread-omni-MIT.txt", "licenses/moon-GPL-3.0.txt",
+    "licenses/weread-omni-MIT.txt",
 }
 RETIRED_REPORTERS = {
     "miuread/read_report_service.lua",
@@ -41,7 +42,7 @@ def build(output):
         for path in files:
             info = ZipInfo(path.relative_to(ROOT).as_posix(), (2020, 1, 1, 0, 0, 0))
             info.create_system = 3
-            info.external_attr = 0o100644 << 16
+            info.external_attr = (0o100755 if info.filename == OPENCC_EXECUTABLE else 0o100644) << 16
             info.compress_type = ZIP_DEFLATED
             archive.writestr(info, payloads[path.relative_to(ROOT).as_posix()])
     with ZipFile(output) as archive:

@@ -317,7 +317,7 @@ function LocalLibrary.book_from_path(path, options)
     options = options or {}
     path = LocalLibrary.normalize(path)
     if LocalLibrary.is_resource_path(path) then return nil end
-    local attr = lfs.attributes(path)
+    local attr = options.attributes or lfs.attributes(path)
     local name = basename(path)
     if not attr or attr.mode ~= "file" or not native_file_visible(name, path) then return nil end
     return {
@@ -427,7 +427,7 @@ function TreeScan:_accept(name)
             self.queue[#self.queue + 1] = full
         end
     elseif attr and attr.mode == "file" then
-        local book = LocalLibrary.book_from_path(full, {include_cover = self.include_cover})
+        local book = LocalLibrary.book_from_path(full, {include_cover=self.include_cover,attributes=attr})
         if book then
             local parent = dirname(full)
             book.parent = LocalLibrary.normalize(parent)

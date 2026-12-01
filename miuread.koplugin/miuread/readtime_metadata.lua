@@ -15,6 +15,11 @@ function M.resolve(store,record)
     local path=tostring(record.path or "")
     if id=="" or path=="" or (book_id(file)~="" and book_id(file)~=id)
         or (file.file and tostring(file.file)~=path) then return 0,"unavailable" end
+    if file.document_format=="pdf" then
+        local n=require("miuread.eink_pdf").time_version(record)
+        if n then return n,"pdf_file_record" end
+        return 0,"unavailable"
+    end
     -- A download staged for installation after the reader closes already has
     -- a NEW version in the library record, while path still contains the OLD
     -- EPUB. Only the current file's embedded identity can resolve that case.

@@ -157,6 +157,41 @@ end
 
 function Annotations:new(api) return setmetatable({api = api}, self) end
 
+-- One small public-review batch supplies excerpts when the bookstore
+-- chapter itself is unavailable under the current account.
+function Annotations:mark_quotes(book_id,uid,marks)
+    local requested,batch={},{}
+    local function identity(range)
+        local first,last,point=Range.parse(range)
+        if first and last>first and not point then return first..":"..last end
+    end
+    for _,mark in ipairs(marks) do
+        if (mark.markText or "")=="" and #batch<20 then
+            local key=identity(mark.range)
+            if key and not requested[key] then
+                requested[key]=mark.range
+                batch[#batch+1]={range=mark.range,count=1,synckey=0}
+            end
+        end
+    end
+    if #batch==0 then return {} end
+    local response=self.api:readreviews(book_id,uid,batch)
+    if type(response)~="table" or type(response.reviews)~="table"
+        or (response.bookId~=nil and tostring(response.bookId)~=tostring(book_id))
+        or (response.chapterUid~=nil and tostring(response.chapterUid)~=tostring(uid)) then return {} end
+    local result={}
+    for _,group in ipairs(response.reviews) do
+        local range=requested[identity(range_key(group))]
+        if range then
+            local rows=review_texts(group)
+            for _,review in ipairs(rows) do
+                if review.abstract~="" then result[range]=review.abstract;break end
+            end
+        end
+    end
+    return result
+end
+
 function Annotations:fetch_range(book_id,uid,range,viewer,cursor)
     local first,last,point=Range.parse(range)
     if not first or not last or last<=first or point then return nil,"想法范围无效" end

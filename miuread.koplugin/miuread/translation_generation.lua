@@ -90,7 +90,7 @@ function M.friendly_error(error_value)
         or message:find("仅限会员",1,true) or message:find("付费会员",1,true)
         or message:find("会员专属",1,true) or lower:find("membership required",1,true)
         or lower:find("paid member",1,true) then
-        return "下载译文需要微信读书付费会员，请确认当前登录账号的会员状态。"
+        return "下载译文需要微信读书付费会员，请确认当前登录账号的会员状态。","membership"
     end
     if message:find("[MiuReadTranslationTimeout]",1,true) then
         return "本章译文还在准备中，已保留下载进度，可以继续阅读原文并稍后重试。"
@@ -106,9 +106,14 @@ function M.friendly_error(error_value)
         or lower:find("translation not supported",1,true)
         or lower:find("translation unavailable",1,true)
         or lower:find("not available for this book",1,true) then
-        return "当前书籍暂不支持微信读书官方翻译，原文可以继续阅读。"
+        return "当前书籍暂不支持微信读书官方翻译，原文可以继续阅读。","unsupported"
     end
     return nil
+end
+
+function M.can_offer_excerpt(error_value)
+    local _,reason=M.friendly_error(error_value)
+    return reason=="membership" or reason=="unsupported"
 end
 
 local function authorize(api, book_id, options)
@@ -166,7 +171,8 @@ local function prepare_chapter(api, book_id, chapters, current_uid, options)
         local version=versions[tostring(current_uid)]
         local stopped=truth(response.stopPoll)
         local tip=type(response.tips)=="string" and response.tips or ""
-        if stopped and M.friendly_error(tip) then error(M.friendly_error(tip)) end
+        local friendly=M.friendly_error(tip)
+        if stopped and friendly then error(friendly) end
         local state=tostring(version)..":"..tostring(stopped)..":"..type(response.curStatus)
         if state~=logged_state then
             logged_state=state
@@ -192,7 +198,7 @@ local function prepare_chapter(api, book_id, chapters, current_uid, options)
             return ready
         end
         if stopped then
-            error(M.friendly_error(tip) or (tip~="" and tip or "微信读书已结束本次请求，但当前章译文尚未就绪。原文件已保留。"))
+            error(friendly or (tip~="" and tip or "微信读书已结束本次请求，但当前章译文尚未就绪。原文件已保留。"))
         end
         if now()>=deadline then error("[MiuReadTranslationTimeout]") end
         if options.progress then options.progress(tip~="" and tip or "正在等待微信读书生成当前章译文") end

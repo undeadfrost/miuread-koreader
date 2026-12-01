@@ -18,18 +18,13 @@ package.preload["miuread.json"]=function()
     return {encode=serialize,decode=function(s) return assert(loadstring("return "..s))() end}
 end
 package.preload["miuread.util"]=function()
-    return {
-        read_file=function(path,binary)
-            local f,err=io.open(path,binary and "rb" or "r")
-            if not f then return nil,err end
-            local data=f:read("*a")
-            f:close()
-            return data
-        end,
-        atomic_write=function(path,body)
-            local f=assert(io.open(path,"wb"));assert(f:write(body));f:close();return true
-        end,
-    }
+    return {read_file=function(path)
+        local f=io.open(path,"rb")
+        if not f then return nil end
+        local content=f:read("*a");f:close();return content
+    end,atomic_write=function(path,body)
+        local f=assert(io.open(path,"wb"));assert(f:write(body));f:close();return true
+    end}
 end
 package.preload["libs/libkoreader-lfs"]=function()
     return {attributes=function(path)
@@ -58,6 +53,17 @@ local rows={{title="第一章 初遇",xpointer="xp100"},
     {title="第二章 风雨",xpointer="xp200"},{title="其他",xpointer="xp300"}}
 assert(M.title_key("第一章 初遇")==M.title_key("第1章 初遇"))
 assert(M.title_key("Chapter 1 Start")=="start")
+local cloud_book={bookId="123",title="同一本书",author="同一作者"}
+local upload={title="《同一本书》",author="同一作者"}
+assert(M.match_book(upload,{cloud_book,cloud_book})==cloud_book)
+assert(not M.match_book(upload,{cloud_book,{bookId="124",title=cloud_book.title,author=cloud_book.author}}))
+assert(not M.match_book({title=upload.title},{cloud_book}))
+assert(M.chapter_number("第三百零二章")==302 and M.chapter_number("第0302回")==302)
+local uploaded={{key="up-302",title="第三百零二章"}}
+local cloud={books={b={catalog={{chapterUid="c302",title="第0302章 夜行"}}}}}
+assert(M.targets(cloud,uploaded,1)[1].chapterUid=="c302")
+cloud.books.b.catalog[2]={chapterUid="alt",title="第三百零二回 别卷"}
+assert(#M.targets(cloud,uploaded,1)==0)
 local entry=registry:for_path(file)
 local targets=M.targets(entry,rows,1)
 assert(#targets==2 and targets[1].manual and targets[2].manual)

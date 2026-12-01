@@ -1,0 +1,13 @@
+# Target the armel Kindle Voyage runtime without requiring a system OpenCC.
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR armv7)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+find_program(OPENCC_ZIG zig REQUIRED)
+set(CMAKE_C_COMPILER "${OPENCC_ZIG}" cc -target arm-linux-musleabi -mcpu=cortex_a8)
+set(CMAKE_CXX_COMPILER "${OPENCC_ZIG}" c++ -target arm-linux-musleabi -mcpu=cortex_a8)
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-static -s -Wl,--gc-sections")
+foreach(lang C CXX)
+  set(CMAKE_${lang}_ARCHIVE_CREATE "\"${OPENCC_ZIG}\" ar qc <TARGET> <LINK_FLAGS> <OBJECTS>")
+  set(CMAKE_${lang}_ARCHIVE_APPEND "\"${OPENCC_ZIG}\" ar q <TARGET> <LINK_FLAGS> <OBJECTS>")
+  set(CMAKE_${lang}_ARCHIVE_FINISH "\"${OPENCC_ZIG}\" ranlib <TARGET>")
+endforeach()

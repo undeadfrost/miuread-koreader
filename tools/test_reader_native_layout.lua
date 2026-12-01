@@ -34,6 +34,9 @@ end}
 plugin:_inherit_chapter_layout("/next.epub")
 assert(recorded.flushed and recorded.copt_font_size==80.5 and recorded.copt_line_spacing==135
     and recorded.font_face=="Native fixture" and not recorded.copt_rotation_mode)
+plugin.ui.doc_settings={readSetting=function(_,key) assert(key=="miuread_chinese_simplified");return false end}
+plugin:_inherit_chapter_layout("/next.epub")
+assert(recorded.miuread_chinese_simplified==false)
 recorded.flushed=false
 plugin:_inherit_chapter_layout("/next.pdf")
 assert(not recorded.flushed)

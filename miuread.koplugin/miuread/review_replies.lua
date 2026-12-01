@@ -61,6 +61,7 @@ function M.normalize_native(payload,id,context,cursor)
     local count=tonumber(data.commentsCount or wrap.commentsCount or review.commentsCount)
     if count and (count<0 or count%1~=0) then count=nil end
     local result=M.normalize({comments=raw,commentsCount=count},id)
+    result.chapter_uid=tostring(context.chapter_uid or "")
     local next_offset=offset+#raw
     result.total=count and math.max(next_offset,count) or next_offset
     if #raw>0 and ((count and next_offset<count) or (not count and #raw==20)) then
@@ -145,6 +146,17 @@ function M.prune_legacy(store,ids)
     local ok,encoded=pcall(Json.encode,db)
     if not ok then return nil,encoded end
     return U.atomic_write(filename,encoded,true)
+end
+
+function M.clear_chapter(store,book_id,uid)
+    local filename=path(store,book_id)
+    local db=read_db(filename)
+    local changed=false
+    for key,row in pairs(db) do
+        if type(row)=="table" and row.chapter_uid==uid then db[key]=nil;changed=true end
+    end
+    if not changed then return true end
+    return U.atomic_write(filename,Json.encode(db),true)
 end
 
 function M.save(store,result,account,book_id)

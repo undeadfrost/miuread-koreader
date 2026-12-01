@@ -266,6 +266,35 @@ local Pdf=require("miuread.eink_pdf")
 local pdf=assert(Pdf.capture({book={book_id="sample"},record={pdf_book_version=4}},3,10))
 assert(Pdf.capture({book={book_id="sample"},record={pdf_book_version=4}},10,10).progress==100)
 assert(not Pdf.capture({book={book_id="sample"},record={pdf_book_version=4}},11,10))
+local pdf_record={path="/books/uploaded.pdf",book={book_id="CB_upload_fixture"},
+    record={file="/books/uploaded.pdf",book_id="CB_upload_fixture",document_format="pdf",
+        pdf_book_version=4,eink_content_mode="eink-offline",complete=true,read_report_enabled=false}}
+local ReadtimeMetadata=require("miuread.readtime_metadata")
+local time_version,version_source=ReadtimeMetadata.resolve({},pdf_record)
+assert(time_version==4 and version_source=="pdf_file_record","legacy native PDF lost its verified version")
+local zero_pdf={path=pdf_record.path,book=pdf_record.book,record={document_format="pdf",complete=true,
+    file=pdf_record.path,book_id=pdf_record.book.book_id,eink_content_mode="eink-offline",pdf_book_version=0}}
+assert(Pdf.time_version(zero_pdf)==0)
+local zero_version,zero_source=ReadtimeMetadata.resolve({},zero_pdf)
+assert(zero_version==0 and zero_source=="pdf_file_record")
+zero_pdf.record.pdf_book_version=nil
+assert(Pdf.time_version(zero_pdf)==nil)
+local sync_source=assert(io.open("miuread.koplugin/miuread/sync.lua","rb"))
+local sync_text=sync_source:read("*a");sync_source:close()
+local gate_start=assert(sync_text:find("function Sync:_read_report_allowed(",1,true))
+local gate_end=assert(sync_text:find("function Sync:entitlement_context(",gate_start,true))
+local SyncGate={}
+setfenv(assert(loadstring(sync_text:sub(gate_start,gate_end-1))),
+    setmetatable({Sync=SyncGate},{__index=_G}))()
+assert(SyncGate:_read_report_allowed(pdf_record),"verified PDF must accept time even with the old metadata flag")
+pdf_record.record.pending_install=true
+assert(not SyncGate:_read_report_allowed(pdf_record) and ReadtimeMetadata.resolve({},pdf_record)==0)
+pdf_record.record.pending_install=nil
+pdf_record.path="/local/uploaded.pdf"
+assert(not SyncGate:_read_report_allowed(pdf_record),"a same-named local PDF must not upload")
+pdf_record.path=pdf_record.record.file
+pdf_record.record.eink_content_mode=nil
+assert(not SyncGate:_read_report_allowed(pdf_record),"unknown PDF provenance must not upload")
 remote={book={chapterUid=1,chapterIdx=1,chapterOffset=0,bookVersion=4,
     updateTime=os.date("!%Y-%m-%dT%H:%M:%SZ",pdf.captured_at-5)}}
 assert(native:pdf_progress("sample").chapter_idx==1)
@@ -351,6 +380,18 @@ remote={}
 local time_only=readtime.prepare(native,"sample",seconds)
 assert(time_only.before==nil and time_only.body.books[1].readingTime==19)
 assert(time_only.body.books[1].chapterUid==nil and time_only.body.books[1].chapterOffset==nil)
+local uploaded_time=readtime.prepare(native,pdf_record.book.book_id,seconds)
+local pdf_time_row=uploaded_time.body.books[1]
+assert(pdf_time_row.bookId==pdf_record.book.book_id and pdf_time_row.bookVersion==time_version)
+assert(pdf_time_row.readingTime==19 and pdf_time_row.chapterUid==nil and pdf_time_row.chapterOffset==nil)
+local sends=0
+local timed_http={post_json=function(_,_,body,options)
+    assert(options.before_dispatch())
+    assert(body.books[1]==pdf_time_row)
+    sends=sends+1
+    return {succ=1}
+end}
+assert(readtime.send(timed_http,uploaded_time,function() return true end).state=="confirmed" and sends==1)
 assert(readtime.receipt(true,false,"HTTP 429, retry_after=60").state=="pending")
 assert(readtime.receipt(true,false,"HTTP 499").state=="unknown")
 assert(readtime.receipt(true,false,"timeout").state=="unknown")

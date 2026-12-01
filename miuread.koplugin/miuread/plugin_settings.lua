@@ -99,10 +99,6 @@ local function display_typography_settings(plugin)
     }
 end
 
-local function lockscreen_settings(plugin)
-    return plugin:home_lockscreen_settings_menu()
-end
-
 local function reader_toolbar_row(plugin)
     return {text="觅阅阅读工具栏",post_text=plugin:_reader_toolbar_setting_summary(),
         checked_func=function() return plugin:_reader_toolbar_enabled() end,keep_menu_open=true,
@@ -115,7 +111,8 @@ function M.home_interface(plugin)
         {text="下拉面板",sub_item_table_func=function() return plugin:home_customization_menu() end},
         reader_toolbar_row(plugin),
         {text="字体与显示",sub_item_table_func=function() return display_typography_settings(plugin) end},
-        {text="锁屏壁纸",post_text=plugin:_home_lockscreen_style_label(plugin:_home_preferences()),sub_item_table_func=function() return lockscreen_settings(plugin) end},
+        {text="锁屏壁纸",post_text_func=function() return plugin:_home_lockscreen_style_label() end,
+            sub_item_table_func=function() return plugin:home_lockscreen_settings_menu() end},
     }
 end
 

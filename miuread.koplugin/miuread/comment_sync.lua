@@ -28,9 +28,19 @@ function CommentSync:load_marks(book_id,uid)
     end
 end
 
+function CommentSync.marks_fresh(marks,reference)
+    if not marks or os.time()-(tonumber(marks.updated_at) or 0)>=1800 then return false end
+    if not reference or marks.reference_quotes_at then return true end
+    for _,mark in ipairs(marks.underlines or {}) do
+        if (mark.markText or "")=="" then return false end
+    end
+    return true
+end
+
 function CommentSync:fetch_marks(book_id,uid,source_context)
     local cached=source_context and self:load_marks(book_id,uid)
     if cached and os.time()-(tonumber(cached.updated_at) or 0)<1800 then
+        if source_context.reference then return self:_reference_mark_quotes(book_id,uid,source_context,cached) end
         self:_prepare_native_source(book_id,uid,source_context,cached)
         return cached
     end
@@ -59,7 +69,47 @@ function CommentSync:fetch_marks(book_id,uid,source_context)
     local data={book_id=tostring(book_id),chapter_uid=tostring(uid),underlines=rows,updated_at=os.time()}
     local saved,err=U.atomic_write(marks_path(self.store,book_id,uid),Json.encode(data),true)
     if not saved then return nil,err or "评论位置保存失败" end
+    if source_context and source_context.reference then
+        return self:_reference_mark_quotes(book_id,uid,source_context,data)
+    end
     self:_prepare_native_source(book_id,uid,source_context,data)
+    return data
+end
+
+function CommentSync:_reference_mark_quotes(book_id,uid,context,data)
+    if data.reference_quotes_at or #(data.underlines or {})==0 then return data end
+    local missing=false
+    for _,mark in ipairs(data.underlines) do if mark.markText=="" then missing=true;break end end
+    if not missing then return data end
+    local source=require("miuread.eink_comment_source")
+    local ok,raw,kind,_,limited
+    if context.reader then
+        ok,raw,kind,_,limited=pcall(context.reader.eink_comment_source,context.reader,book_id,uid)
+    end
+    local map
+    if ok and not limited and type(raw)=="string" and #raw<=2*1024*1024
+        and U.is_valid_utf8(raw) and (kind=="text" or kind=="html") then
+        local mapped,value=pcall(source.make_map,raw,kind)
+        if mapped then map=value end
+    end
+    local remaining=false
+    for _,mark in ipairs(data.underlines) do
+        if mark.markText=="" then
+            mark.markText=map and source.quote(map,mark.range) or ""
+            if mark.markText=="" then remaining=true end
+        end
+    end
+    if remaining then
+        local fetched,quotes=pcall(self.annotations.mark_quotes,self.annotations,book_id,uid,data.underlines)
+        if fetched then
+            for _,mark in ipairs(data.underlines) do
+                if mark.markText=="" then mark.markText=quotes[mark.range] or "" end
+            end
+        end
+    end
+    data.reference_quotes_at=os.time()
+    local saved,err=U.atomic_write(marks_path(self.store,book_id,uid),Json.encode(data),true)
+    if not saved then return nil,err end
     return data
 end
 

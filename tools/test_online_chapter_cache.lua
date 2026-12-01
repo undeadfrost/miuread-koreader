@@ -92,15 +92,20 @@ local env=setmetatable({Plugin=Plugin,normalized_reader_file=function(value) ret
 setfenv(assert(loadstring(text:sub(first,last-1))),env)()
 local online=add("book","6","online")
 local status={onEndOfBook=function() return "normal book completion" end}
-local host=setmetatable({store=store,ui={status=status},file=online},{__index=Plugin})
-function store:file_record_fast(path)
-    assert(path==online)
-    return {book_id="book"},{chapter_uid="6"}
-end
+local rolling={onGotoViewRel=function() return status:onEndOfBook() end}
+local document={}
+local host=setmetatable({store=store,ui={status=status,rolling=rolling,document=document},
+    file=online,_comment_reading={document=document,page=10,first=10,
+        chapter={book_id="book",uid="6",start=1}}},{__index=Plugin})
 function host:_current_document_path() return self.file end
+function host:_reader_session_is_weread() return self.file==online end
+function host:_reader_toolbar_cache() return {total=10} end
+function host:_finish_public_comment_chapter(chapter) assert(chapter.uid=="6") end
 function host:onEndOfBook() self.chapter_done=true;return true end
 host:_install_online_eof_hook()
-assert(status:onEndOfBook()==true and host.chapter_done and contents[online..".miuread-eof"])
+assert(rolling:onGotoViewRel(1)==true and host.chapter_done and not contents[online..".miuread-eof"])
+host._comment_reading.first=1
+assert(rolling:onGotoViewRel(1)==true and contents[online..".miuread-eof"])
 host.file="/books/normal.epub"
 assert(status:onEndOfBook()=="normal book completion")
 os.remove=os_remove

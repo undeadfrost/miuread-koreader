@@ -26,6 +26,52 @@ function Binding:new(store)
     local root=tostring(store and store.data_dir or "")
     return setmetatable({path=root.."/local_book_bindings.json",data=nil},self)
 end
+function Binding.upload_key(account,id)
+    account,id=tostring(account or ""),tostring(id or "")
+    if not account:match("^%d+$") or not id:match("^CB_[%w_%-]+$") then return nil end
+    return "upload:"..account..":"..id
+end
+function Binding.is_store_book_id(id)
+    return type(id)=="string" and #id<=128 and id:match("^[%w_%-]+$")~=nil
+        and not id:match("^CB_") and not id:match("^MP_")
+end
+
+function Binding.search_books(data,upload)
+    local Bookstore=require("miuread.bookstore_data")
+    local books,stats={}, {returned=0,invalid=0,excluded=0}
+    local groups={[0]=true,[10]=true,[16]=true,[17]=true}
+    local function visit(row,depth,eligible)
+        if type(row)~="table" or next(row)==nil or depth>5 then return end
+        if type(row.books)=="table" or type(row.results)=="table" or type(row.updated)=="table"
+            or type(row.data)=="table" or #row>0 then
+            local scope=tonumber(row.scope)
+            local allowed=eligible and (scope==nil or groups[scope]==true)
+            for _,list in ipairs({row.books or false,row.results or false,row.updated or false,row.data or false,row}) do
+                if list==row then
+                    for _,child in ipairs(list) do visit(child,depth+1,allowed) end
+                else
+                    visit(list,depth+1,allowed)
+                end
+            end
+        else
+            stats.returned=stats.returned+1
+            local book=Bookstore.book(row)
+            if not book then stats.invalid=stats.invalid+1
+            elseif upload and (not eligible or not Binding.is_store_book_id(book.bookId)) then
+                stats.excluded=stats.excluded+1
+            else
+                book.catalog=row.catalog
+                books[#books+1]=book
+            end
+        end
+    end
+    visit(data,0,true)
+    return books,stats
+end
+
+local function upload_key(key)
+    return type(key)=="string" and key:match("^upload:%d+:CB_[%w_%-]+$")~=nil
+end
 function Binding:_all()
     if self.data then return self.data end
     local data={version=1,files={}}
@@ -35,18 +81,23 @@ function Binding:_all()
         local ok,result=pcall(Json.decode,body or "")
         if ok and type(result)=="table" and type(result.files)=="table" then data=result end
     end
+    data.uploads=type(data.uploads)=="table" and data.uploads or {}
     self.data=data
     return data
 end
 function Binding:_save()
     local ok,encoded=pcall(Json.encode,self:_all())
     if not ok then return false,encoded end
-    return U.atomic_write(self.path,encoded,true)
+    local saved,err=U.atomic_write(self.path,encoded,true)
+    if not saved then self.data=nil end
+    return saved,err
 end
 function Binding:for_path(path,create)
-    local fp=Binding.fingerprint(path)
+    local cloud=upload_key(path)
+    local fp=cloud and path or Binding.fingerprint(path)
     if not fp then return nil,nil end
-    local files=self:_all().files
+    local data=self:_all()
+    local files=cloud and data.uploads or data.files
     local entry=files[fp]
     if not entry and create then
         entry={books={},manual={},locations={}}
@@ -61,13 +112,19 @@ end
 function Binding:bind(path,book,chapters)
     local id=tostring(book and (book.bookId or book.book_id) or "")
     if id=="" then return false,"bookId missing" end
-    local entry=self:for_path(path,true)
-    if not entry then return false,"invalid EPUB" end
+    local cloud=upload_key(path)
+    if cloud and not Binding.is_store_book_id(id) then return false,"请选择微信读书书城版" end
     local result={bookId=id,title=tostring(book.title or book.name or id),author=tostring(book.author or ""),catalog={}}
     for _,ch in ipairs(chapters or {}) do
         local uid=tostring(ch.chapterUid or ch.uid or ch.chapter_uid or "")
-        if uid~="" then result.catalog[#result.catalog+1]={chapterUid=uid,title=tostring(ch.title or "")} end
+        if uid~="" and (not cloud or not ch.structural) then
+            result.catalog[#result.catalog+1]={chapterUid=uid,title=tostring(ch.title or "")}
+        end
     end
+    if #result.catalog==0 then return false,"书城版无可匹配章节" end
+    local entry=self:for_path(path,true)
+    if not entry then return false,"invalid EPUB" end
+    if cloud and not entry.books[id] then entry.books,entry.manual,entry.locations={},{},{} end
     entry.books[id]=result
     return self:_save()
 end
@@ -85,9 +142,17 @@ end
 function Binding:assign(path,index,book_id,uid,append)
     local entry=self:for_path(path)
     if not entry or not entry.books[tostring(book_id)] then return false,"book not bound" end
-    index=tostring(math.floor(tonumber(index) or 0))
-    if index=="0" or tostring(uid or "")=="" then return false,"invalid chapter" end
+    index=upload_key(path) and tostring(index or "") or tostring(math.floor(tonumber(index) or 0))
+    if index=="" or index=="0" or tostring(uid or "")=="" then return false,"invalid chapter" end
     local row={bookId=tostring(book_id),chapterUid=tostring(uid)}
+    if upload_key(path) then
+        local found=false
+        for _,chapter in ipairs(entry.books[row.bookId].catalog) do
+            if chapter.chapterUid==row.chapterUid then found=true;break end
+        end
+        if not found then return false,"书城版章节不存在" end
+        append=false
+    end
     local assignments=append and (entry.manual[index] or {}) or {}
     for _,existing in ipairs(assignments) do
         if existing.bookId==row.bookId and existing.chapterUid==row.chapterUid then return true end

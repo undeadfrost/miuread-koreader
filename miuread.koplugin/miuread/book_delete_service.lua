@@ -552,7 +552,8 @@ function Service:commit(plan)
         repair_store_recent(self, plan, false)
     elseif scope == "book" then
         repair_store_recent(self, plan, true)
-        self.store:forget_book_local_state(plan.book_id)
+        local saved,err=self.store:forget_book_local_state(plan.book_id)
+        if not saved then error(err or "无法保存整本删除后的书籍状态",0) end
         local replies_ok,replies_error=require("miuread.review_replies").prune_legacy(self.store,plan.legacy_reply_ids)
         if not replies_ok then logger.warn("[MiuRead][Comments] legacy reply cleanup failed",tostring(replies_error)) end
         prune_network_metadata(self.store, plan.book_id, nil)
@@ -640,7 +641,13 @@ function Service:verify(plan)
             end
         elseif row then residual_refs[#residual_refs+1]="chapter" end
     end
-    if scope == "book" and self.store:book(plan.book_id) ~= nil then residual_refs[#residual_refs + 1] = "library" end
+    if scope == "book" then
+        if self.store:book(plan.book_id) ~= nil then residual_refs[#residual_refs + 1] = "library" end
+        local session=self.store:session(plan.book_id) or {}
+        if session.pending_progress or session.pending_progress_coordinate or session.pending_unresolved_position then
+            residual_refs[#residual_refs + 1] = "sessions"
+        end
+    end
     if not plan.download_only then
         local recent_hit, recent_name = store_has_removed_reference(self.store, plan)
         if recent_hit then residual_refs[#residual_refs + 1] = recent_name end
