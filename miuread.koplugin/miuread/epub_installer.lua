@@ -67,17 +67,22 @@ local function entry_offset(file,entry)
     return entry.offset+30+le16(header,27)+le16(header,29)
 end
 
-local function read_entry(path,entry)
+local function read_stored_entry(file,entry)
     if not entry or entry.method~=0 then return nil,"EPUB 元数据条目不是未压缩格式" end
-    local file,err=io.open(path,"rb")
-    if not file then return nil,err end
     local offset,offset_error=entry_offset(file,entry)
-    if not offset then file:close(); return nil,offset_error end
+    if not offset then return nil,offset_error end
     file:seek("set",offset)
     local data=file:read(entry.uncompressed)
-    file:close()
     if not data or #data~=entry.uncompressed then return nil,"EPUB 元数据读取不完整" end
     return data
+end
+
+local function read_entry(path,entry)
+    local file,err=io.open(path,"rb")
+    if not file then return nil,err end
+    local data,reason=read_stored_entry(file,entry)
+    file:close()
+    return data,reason
 end
 
 
@@ -376,19 +381,26 @@ end
 function Installer.visit_chapter_text(path, callback)
     local meta, entries = Installer.inspect(path)
     if not meta then return nil, entries end
-    local bytes = 0
-    for index = 1, meta._chapter_count do
-        local entry = entries[string.format("OEBPS/text/chapter-%04d.xhtml", index)]
-        bytes = bytes + entry.uncompressed
-        if entry.uncompressed > 2*1024*1024 or bytes > 64*1024*1024 then
-            return nil, "translation_inspection_size_limit"
+    local file,open_error=io.open(path,"rb")
+    if not file then return nil,open_error end
+    local ok,visited,reason=pcall(function()
+        local bytes=0
+        for index=1,meta._chapter_count do
+            local entry=entries[string.format("OEBPS/text/chapter-%04d.xhtml",index)]
+            bytes=bytes+entry.uncompressed
+            if entry.uncompressed>2*1024*1024 or bytes>64*1024*1024 then
+                return nil,"translation_inspection_size_limit"
+            end
+            local html,err=read_stored_entry(file,entry)
+            if not html then return nil,err end
+            local accepted,why=callback(html,index,(meta.chapters or {})[index] or {})
+            if not accepted then return nil,why or "chapter_inspection_failed" end
         end
-        local html, err = read_entry(path, entry)
-        if not html then return nil, err end
-        local accepted, reason = callback(html, index, (meta.chapters or {})[index] or {})
-        if not accepted then return nil, reason or "chapter_inspection_failed" end
-    end
-    return true, meta
+        return true,meta
+    end)
+    file:close()
+    if not ok then error(visited,0) end
+    return visited,reason
 end
 
 local function contains_all(new_chapters,old_chapters)

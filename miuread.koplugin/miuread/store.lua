@@ -1828,10 +1828,11 @@ function Store:forget_book(id) local all=self:library(); all[tostring(id)]=nil; 
 function Store:forget_book_local_state(id)
     local key=tostring(id or "")
     if key=="" then return false end
-    local all=self:library(); all[key]=nil; self:set("library",all)
-    local prefetch=self:get("prefetch_cache",{}); prefetch[key]=nil; self:set("prefetch_cache",prefetch)
+    local all=self:library(); all[key]=nil; self.db:saveSetting("library",all)
+    local prefetch=self:get("prefetch_cache",{}); prefetch[key]=nil; self.db:saveSetting("prefetch_cache",prefetch)
+    local saved,err=self:flush("forget_book:"..key,key)
+    if not saved then return false,err end
     U.remove_tree(self:prefetch_book_path(key))
-    local sessions=self:get("sessions",{}); sessions[key]=nil; self:set("sessions",sessions)
     local covers=self:get("cover_index",{}); covers[key]=nil; self:set("cover_index",covers)
     -- Drop per-book queued cloud-finished intents so local deletion cannot
     -- cause an old pending request to be transmitted on a later resume.
@@ -1983,8 +1984,7 @@ function Store:delete_book(id)
         if path~="" and path~=favorites and path~=favorites.."-wal"
             and path~=favorites.."-shm" then U.remove_tree(path) end
     end
-    self:forget_book_local_state(key)
-    return true
+    return self:forget_book_local_state(key)
 end
 function Store:all_books()
     local o={}; for id,b in pairs(self:library()) do local x=U.copy(b); x.book_id=x.book_id or id; o[#o+1]=x end
@@ -2710,6 +2710,11 @@ function Store:save_session(id,patch,flush_now)
     local keep_chapters=not library_catalog_available(library,k)
     local current=type(a[k])=="table" and a[k] or {}
     local incoming=type(patch)=="table" and U.copy(patch) or {}
+    local deleted_epoch=tonumber(current.book_delete_epoch) or 0
+    local task=incoming.pending_progress or incoming.pending_progress_coordinate or incoming.pending_unresolved_position
+    local incoming_epoch=tonumber(incoming.progress_epoch or (type(task)=="table" and task.progress_epoch))
+    if incoming_epoch and incoming_epoch<deleted_epoch then return current,false,"stale_progress_epoch" end
+    incoming.book_delete_epoch=nil
     -- Compact both sides before deep merge. This repairs already-persisted
     -- cyclic/bloated 5.9 position state and prevents the merge itself from
     -- recursing into a diagnostic source graph.
@@ -2750,7 +2755,7 @@ function Store:save_session(id,patch,flush_now)
     self.db:saveSetting("sessions",a)
     if flush_now~=false then
         local saved,err=self:flush("session:"..k)
-        return a[k],saved,err
+        return self:session(k),saved,err
     end
     return a[k],true
 end
@@ -3043,13 +3048,25 @@ local function progress_session_rank(row)
     return 0
 end
 
-local function merge_newer_progress_sessions(memory_sessions,disk_sessions)
+local function merge_newer_progress_sessions(memory_sessions,disk_sessions,deleted_book_id)
     memory_sessions=type(memory_sessions)=="table" and memory_sessions or {}
     disk_sessions=type(disk_sessions)=="table" and disk_sessions or {}
+    if deleted_book_id then
+        local memory=type(memory_sessions[deleted_book_id])=="table" and memory_sessions[deleted_book_id] or {}
+        local disk=type(disk_sessions[deleted_book_id])=="table" and disk_sessions[deleted_book_id] or {}
+        local epoch=math.max(1,tonumber(memory.progress_epoch) or 1,tonumber(disk.progress_epoch) or 1)+1
+        -- Keep the deletion generation on later sessions so stale instances
+        -- cannot restore the old file or progress after the book is downloaded again.
+        memory_sessions[deleted_book_id]={progress_epoch=epoch,book_delete_epoch=epoch}
+    end
     for id,disk_row in pairs(disk_sessions) do
         if type(disk_row)=="table" then
             local memory_row=type(memory_sessions[id])=="table" and memory_sessions[id] or nil
-            if memory_row then
+            local disk_delete_epoch=tonumber(disk_row.book_delete_epoch) or 0
+            local memory_delete_epoch=memory_row and tonumber(memory_row.book_delete_epoch) or 0
+            if disk_delete_epoch>memory_delete_epoch then
+                memory_sessions[id]=U.copy(disk_row)
+            elseif memory_row and disk_delete_epoch==memory_delete_epoch then
                 local disk_epoch=math.max(1,tonumber(disk_row.progress_epoch or 1) or 1)
                 local memory_epoch=math.max(1,tonumber(memory_row.progress_epoch or 1) or 1)
                 local disk_seq=progress_session_sequence(disk_row)
@@ -3076,8 +3093,8 @@ local function merge_newer_progress_sessions(memory_sessions,disk_sessions)
                         memory_row[field]=U.copy(disk_row[field])
                     end
                 end
-            elseif progress_session_sequence(disk_row)>0
-                or (tonumber(disk_row.progress_epoch or 1) or 1)>1 then
+            elseif not memory_row and (progress_session_sequence(disk_row)>0
+                or (tonumber(disk_row.progress_epoch or 1) or 1)>1) then
                 memory_sessions[id]=U.copy(disk_row)
             end
         end
@@ -3168,16 +3185,17 @@ local function incremental_settings_payload(data,path,previous_entries,disk_data
     return "-- "..tostring(path or "").."\nreturn {"..table.concat(parts).."}\n",parsed,entries,changed
 end
 
-function Store:flush(reason)
+function Store:flush(reason,deleted_book_id)
     local flush_started=store_perf_clock()
     reason=tostring(reason or "direct")
     local navigation=pending_home_navigation(self)
     local disk_data
     if not self.isolated then
         disk_data=self:_read_settings_file()
-        if type(disk_data)=="table" then
-            self.db.data.sessions=merge_newer_progress_sessions(self.db.data.sessions,disk_data.sessions)
-        end
+    end
+    if type(disk_data)=="table" or deleted_book_id then
+        self.db.data.sessions=merge_newer_progress_sessions(
+            self.db.data.sessions,disk_data and disk_data.sessions,deleted_book_id)
     end
     -- Apply the v2 session compacting invariant on every flush as a final
     -- safety net. This also repairs a stale Home Store instance before it can

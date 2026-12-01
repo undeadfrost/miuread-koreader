@@ -83,6 +83,12 @@ local function path_size(path)
     return total
 end
 
+function CacheCleanupTask.is_chinese_display_cache(name)
+    name=tostring(name or ""):gsub("%.tmp%-%d+%-%d+$",""):gsub("%.previous%-%d+%-%d+$","")
+    local hash=name:match("^chinese%-display%-([0-9a-f]+)%.json$")
+    return hash~=nil and #hash==64
+end
+
 local function is_download_temp_name(name)
     name = tostring(name or "")
     return name == "download-task-owner.json"
@@ -96,6 +102,7 @@ local function is_download_temp_name(name)
         or name:match("^extension%-.+%.zip$") ~= nil
         or name:match("^extension%-json%-.+%.json$") ~= nil
         or name:match("^extension%-stage%-.+") ~= nil
+        or CacheCleanupTask.is_chinese_display_cache(name)
 end
 
 local function validate_delete_path(path, policy)
@@ -104,6 +111,7 @@ local function validate_delete_path(path, policy)
     local data_dir = normalize_path(policy.data_dir)
     local cache_books_dir = normalize_path(policy.cache_books_dir)
     local books_root = normalize_path(policy.books_root)
+    local prefetch_dir = normalize_path(policy.prefetch_dir)
     local covers_dir = normalize_path(policy.covers_dir)
     local temp_dir = normalize_path(policy.temp_dir)
     path = normalize_path(path)
@@ -138,6 +146,24 @@ local function validate_delete_path(path, policy)
     if mode == "cover_cache" then
         if path == covers_dir then return true end
         return false, "只允许清理封面缓存目录"
+    end
+
+    if mode == "prefetch_delete" then
+        local book_dir = parent_dir(path)
+        local book = basename(book_dir)
+        local name = basename(path)
+        local kind, extension = name:match("^[%w._%-]+%-(%a+)%.(%a+)$")
+        if not direct_child(book_dir, prefetch_dir) or book == "." or book == ".."
+            or (kind ~= "clean" and kind ~= "notes") or (extension ~= "epub" and extension ~= "txt") then
+            return false, "只允许清理下一章预读取缓存"
+        end
+        local attributes = lfs.symlinkattributes or lfs.attributes
+        local file_mode = attributes(path, "mode")
+        if attributes(prefetch_dir, "mode") == "link" or attributes(book_dir, "mode") == "link"
+            or (file_mode and file_mode ~= "file") then
+            return false, "预读取缓存路径不是普通文件"
+        end
+        return true
     end
 
     if mode == "variant_delete" or mode == "chapter_delete" then
@@ -250,6 +276,7 @@ function CacheCleanupTask:start(paths, on_done, policy)
     policy.data_dir = policy.data_dir or self.store.data_dir
     policy.cache_books_dir = policy.cache_books_dir or self.store.cache_books_dir
     policy.books_root = policy.books_root or self.store:books_root()
+    policy.prefetch_dir = policy.prefetch_dir or self.store.prefetch_dir
     policy.covers_dir = policy.covers_dir or self.store.covers_dir
     policy.temp_dir = policy.temp_dir or self.store.temp_dir
 

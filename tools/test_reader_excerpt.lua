@@ -103,3 +103,32 @@ assert(host:_show_reader_external_translation() and #requested==3)
 online=false
 assert(host:_show_reader_external_translation() and #requested==3)
 assert(opened.text=="First paragraph.")
+
+-- Exercise the real worker configuration on Android with a deferred child.
+local jobs,child,result={},nil,nil
+package.loaded["ffi/util"]={
+    isAndroid=function() return true end,
+    runInSubProcess=function(task) child=task;return 1 end,
+    isSubProcessDone=function() return child==nil end,
+}
+package.loaded["ui/uimanager"]={scheduleIn=function(_,_,task) jobs[#jobs+1]=task end}
+package.loaded["miuread.subprocess_hygiene"]={close_inherited_sockets=function() end}
+package.loaded["miuread.json"]={encode=function(value) return value end,decode=function(value) return value end}
+package.loaded.logger={}
+local worker_file
+U.atomic_write=function(_,value) worker_file=value; return true end
+U.read_file=function() return worker_file end
+host.store.temp_dir="/test"
+config.Async=require("miuread.async")
+local job_start=assert(source:find("function Plugin:_reader_excerpt_job(",1,true))
+local job_end=assert(source:find("\nend\n",job_start,true))
+setfenv(assert(loadstring(source:sub(job_start,job_end+3))),setmetatable(config,{__index=_G}))()
+for _,label in ipairs({"mymemory-translation","weread-translation-membership"}) do
+    result=nil
+    assert(host:_reader_excerpt_job(label,function() return label end,function(value) result=value end))
+    assert(child and not result)
+    child()
+    child=nil
+    table.remove(jobs,1)()
+    assert(result.ok and result.value==label)
+end

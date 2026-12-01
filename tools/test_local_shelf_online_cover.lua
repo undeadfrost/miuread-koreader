@@ -327,7 +327,8 @@ toolbar.ui.handleEvent=function(_,event)
     events[#events+1]=event
 end
 toolbar._install_marks_getCssText_wrapper=function() return true end
-toolbar._reader_translation_profile=function() return paired end
+local reader_chinese_profile=toolbar._reader_chinese_profile
+toolbar._reader_chinese_profile=function() return paired end
 toolbar.toast=function() end
 translation_env.Event={new=function(_,name,arg) return {name=name,arg=arg} end}
 translation_env.logger={warn=function() end}
@@ -343,7 +344,7 @@ toolbar._show_reader_chinese_excerpt=function() chinese_preview=chinese_preview+
 assert(toolbar:_toggle_reader_chinese()==true and simplified==false and chinese_preview==1)
 uid="7"
 refresh_fail=false
-toolbar._reader_translation_profile=function() return {chapters={complete}} end
+toolbar._reader_chinese_profile=function() return {chapters={complete}} end
 toolbar.ui.rolling.xpointer="/body/DocFragment[1]/body/p[1]/text().3"
 toolbar.ui.document.isXPointerInDocument=function(_,xp) return not xp:find("text()",1,true) end
 assert(toolbar:_toggle_reader_chinese() and simplified==true)
@@ -354,18 +355,108 @@ if arg and arg[1] then
     util.xml=function(s) return (tostring(s or ""):gsub("&","&amp;"):gsub("<","&lt;"):gsub(">","&gt;"):gsub('"',"&quot;")) end
     util.id_name=tostring
     util.mkdir=function(path) assert(path==arg[1]) end
-    local book_meta={book_id="test-7",chapters={{uid="7"}}}
-    local json_fixture='{"book_id":"test-7","chapters":[{"uid":"7"}]}'
+    local book_meta={book_id="test-7",chapters={}}
+    local book_chapters={}
+    local json_fixture
+    local cached_json
     package.loaded["miuread.json"]={
-        encode=function(data) assert(data==book_meta);return json_fixture end,
-        decode=function(data) assert(data==json_fixture);return book_meta end,
+        encode=function(data)
+            if data==book_meta then
+                local rows={}
+                for _,chapter in ipairs(data.chapters) do
+                    rows[#rows+1]=string.format('{"uid":"%s"}',chapter.uid)
+                end
+                json_fixture='{"book_id":"test-7","chapters":['..table.concat(rows,",")..']}'
+                return json_fixture
+            end
+            cached_json=data
+            return "chinese_profile"
+        end,
+        decode=function(data)
+            if data==json_fixture then return book_meta end
+            assert(data=="chinese_profile")
+            return cached_json
+        end,
     }
     local path=arg[1].."/native-chinese.epub"
     local body=assert(html:match("<body[^>]*>(.-)</body>"))
-    require("miuread.epub").build(path,{bookId="test-7",title="简繁测试"},{{uid="7",title="测试",body=body}},nil,{},nil,book_meta)
+    for index=1,12 do
+        local chapter_uid=tostring(index+6)
+        book_chapters[index]={uid=chapter_uid,title="测试",body=body}
+        book_meta.chapters[index]={uid=chapter_uid}
+    end
+    require("miuread.epub").build(path,{bookId="test-7",title="简繁测试"},book_chapters,nil,{},nil,book_meta)
     local before=assert(require("miuread.digests").sha256_file(path))
-    local from_epub=assert(Translation.inspect(path))
-    assert(from_epub.book_id=="test-7" and Translation.has_chinese_pair(from_epub,"7") and from_epub.blocks==1)
+
+    toolbar._reader_chinese_profile=reader_chinese_profile
+    toolbar._current_document_path=function() return path end
+    toolbar.store={temp_dir=arg[1]}
+    local modified=10
+    translation_env.lfs=require("libs/libkoreader-lfs")
+    translation_env.lfs.attributes=function() return {size=123,modification=modified} end
+    util.read_file=function(filename)
+        local file=io.open(filename,"rb")
+        if not file then return nil end
+        local content=file:read("*a")
+        file:close()
+        return content
+    end
+    util.atomic_write=function(filename,content)
+        local file=assert(io.open(filename,"wb"))
+        assert(file:write(content)); assert(file:close())
+        return true
+    end
+    local task,callback
+    toolbar._reader_chinese_profile_worker={
+        busy=function() return task~=nil end,
+        run=function(_,label,work,done)
+            assert(label=="reader-chinese-profile" and not task)
+            task,callback=work,done
+            return true
+        end,
+    }
+    local opens,open=0,io.open
+    io.open=function(filename,...)
+        if filename==path then opens=opens+1 end
+        return open(filename,...)
+    end
+    assert(not toolbar:_reader_chinese_css() and opens==0)
+    assert(toolbar:_toggle_reader_chinese() and simplified==true and opens==0 and task)
+    local prepared=task()
+    task=nil
+    callback({ok=true,value=prepared})
+    assert(simplified==false and opens==4 and #prepared.chapters==12)
+    assert(toolbar:_reader_chinese_css():find("wr%-simplified"))
+    assert(toolbar._reader_chinese_cache.file:match("/chinese%-display%-%x+%.json$"))
+    method(toolbar,"_install_marks_getCssText_wrapper",{})
+    toolbar._annotation_mark_hide_css=function() return nil end
+    toolbar._reader_translation_css=function() return nil end
+    toolbar.ui.styletweak={getCssText=function() return "/* existing CSS */" end}
+    assert(toolbar:_install_marks_getCssText_wrapper(toolbar.ui.styletweak))
+    mode="original"
+    local css=toolbar.ui.styletweak:getCssText()
+    assert(css:find(".wr-translation { display: none !important; }",1,true))
+    assert(css:find(".wr-simplified { display: none !important; }",1,true))
+    mode="bilingual"
+    assert(not toolbar.ui.styletweak:getCssText():find(".wr-translation",1,true))
+
+    toolbar.ui.document={}
+    toolbar._reader_chinese_cache=nil
+    assert(toolbar:_reader_chinese_css():find("wr%-simplified") and opens==4)
+    cached_json.profile={chapters={false}}
+    toolbar._reader_chinese_cache=nil
+    assert(toolbar:_reader_chinese_css()==nil and opens==4)
+    modified=11
+    assert(not toolbar:_reader_chinese_css() and opens==4)
+    toolbar:_restore_reader_chinese()
+    assert(task and opens==4)
+    local rebuilt=task()
+    task=nil
+    toolbar.ui.document={}
+    events={}
+    callback({ok=true,value=rebuilt})
+    assert(#events==0 and opens==8)
+    io.open=open
     assert(require("miuread.digests").sha256_file(path)==before)
 end
 print("Local shelf, online cover and translation display paths passed")

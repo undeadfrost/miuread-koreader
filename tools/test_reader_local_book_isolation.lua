@@ -145,6 +145,8 @@ load_plugin_methods(ROOT,{
     "_remember_home_body_font",
     "_cancel_eink_source_prewarm",
     "onReaderReady",
+    "_restore_reader_chinese",
+    "_reader_chinese_simplified",
     "onPageUpdate",
     "onCloseDocument",
     "onFlushSettings",

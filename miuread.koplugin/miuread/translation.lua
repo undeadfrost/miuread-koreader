@@ -668,4 +668,51 @@ function M.inspect(path)
     return profile
 end
 
+function M.chinese_fingerprint(path,attrs)
+    if not attrs or not attrs.size then return nil end
+    return table.concat({path,attrs.size,attrs.modification or "",attrs.change or "",attrs.ino or ""},"\n")
+end
+
+function M.read_chinese_profile(file,fingerprint)
+    if not file then return nil end
+    local raw=require("miuread.util").read_file(file,true)
+    if not raw then return nil end
+    local ok,row=pcall(require("miuread.json").decode,raw)
+    if not ok or type(row)~="table" or row.version~=1 or row.fingerprint~=fingerprint then return nil end
+    local profile=row.profile
+    if type(profile)~="table" or type(profile.chapters)~="table"
+        or (profile.original_translation_css~=nil and type(profile.original_translation_css)~="string") then return nil end
+    for _,chapter in ipairs(profile.chapters) do
+        if type(chapter)~="table" or type(chapter.chapter_uid)~="string"
+            or type(chapter.fragment_index)~="number" or type(chapter.chinese_pairs)~="table" then return nil end
+        for _,pair in ipairs(chapter.chinese_pairs) do
+            if type(pair)~="table" or type(pair.tag)~="string" or type(pair.original_path)~="string"
+                or type(pair.translation_path)~="string"
+                or (pair.offset_limit~=nil and type(pair.offset_limit)~="number") then return nil end
+        end
+    end
+    return profile
+end
+
+function M.prepare_chinese_profile(path,file,fingerprint)
+    local profile=M.inspect(path)
+    local chinese={chapters={}}
+    if not profile then return chinese end
+    chinese.original_translation_css=M.css(profile,"original")
+    for _,chapter in ipairs(profile.chapters) do
+        if #(chapter.chinese_pairs or {})>0 then
+            chinese.chapters[#chinese.chapters+1]={chapter_uid=chapter.chapter_uid,
+                fragment_index=chapter.fragment_index,chinese_complete=chapter.chinese_complete,
+                chinese_pairs=chapter.chinese_pairs}
+        end
+    end
+    local attrs=require("libs/libkoreader-lfs").attributes(path)
+    if M.chinese_fingerprint(path,attrs)~=fingerprint then error("EPUB changed during inspection",0) end
+    if file then
+        local encoded=require("miuread.json").encode({version=1,fingerprint=fingerprint,profile=chinese})
+        require("miuread.util").atomic_write(file,encoded,true)
+    end
+    return chinese
+end
+
 return M
