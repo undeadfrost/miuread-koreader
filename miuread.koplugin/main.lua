@@ -1373,15 +1373,15 @@ local SYNC_NOTICES = {
 function Plugin:_sync_notice(kind, timeout)
     local notice=SYNC_NOTICES[tostring(kind or "")]
     if not notice then return false end
-    local ok,err=pcall(StatusToast.show,{
+    local ok,toast_or_error=pcall(StatusToast.show,{
         title="", text=notice.text, icon_key=notice.icon,
         single_line=true, timeout=tonumber(timeout) or notice.timeout,
     })
     if not ok then
-        logger.warn("[MiuRead][SyncNotice] toast failed",tostring(kind),tostring(err))
+        logger.warn("[MiuRead][SyncNotice] toast failed",tostring(kind),tostring(toast_or_error))
         self:toast(notice.text,tonumber(timeout) or notice.timeout)
     end
-    return ok
+    return ok,ok and toast_or_error or nil
 end
 function Plugin:_original_weread_plugin_present()
     local plugins_root=ROOT:match("^(.*)/[^/]+$") or "."
@@ -14797,6 +14797,7 @@ end
 
 function Plugin:_open_online_toc_chapter(view,uid)
     if normalized_reader_file(self:_current_document_path())~=view.path or reader_close_active() then return false end
+    self:_supersede_open_progress_for_chapter(view.book_id)
     if uid==view.current_uid then
         local ui=self.ui
         if ui.link and type(ui.link.addCurrentLocationToStack)=="function" then
@@ -26839,6 +26840,7 @@ function Plugin:_switch_single_chapter_file(path,book_id,chapter_uid,reason)
         return self:open_file(path)
     end
     if self._chapter_transition_active==true and normalized_reader_file(self._chapter_transition_target)==path then return true end
+    self:_supersede_open_progress_for_chapter(book_id)
     self:_cancel_chapter_prefetch("continuous chapter switch")
     self:_reset_chapter_navigation_context("continuous chapter switch")
     self:_close_miuread_transients()
@@ -26898,6 +26900,7 @@ function Plugin:_open_next_single_chapter(options)
         self:status_toast("下一章",ctx.next_title.."正在准备",2)
         return true
     end
+    self:_supersede_open_progress_for_chapter(ctx.book_id)
     if ctx.existing then
         return self:_switch_single_chapter_file(ctx.existing.file,ctx.book_id,ctx.next_uid,options.source or "next")
     end
@@ -30732,6 +30735,7 @@ function Plugin:_finish_auto_position_check(book_id,reason)
     local id=tostring(book_id or "")
     if id~="" and type(self._position_resolution_contexts)=="table" then self._position_resolution_contexts[id]=nil end
     if id=="" or tostring(self._auto_position_check_book_id or "")==id then
+        self._auto_position_check_token=nil
         self._auto_position_check_active=false
         self._auto_position_check_book_id=nil
         self._auto_position_check_started_at=nil
@@ -30742,7 +30746,33 @@ function Plugin:_finish_auto_position_check(book_id,reason)
     return true
 end
 
+function Plugin:_supersede_open_progress_for_chapter(book_id)
+    local document=self.ui and self.ui.document
+    if not document then return end
+    local id=tostring(book_id or "")
+    local checking=self._auto_position_check_token~=nil
+        and tostring(self._auto_position_check_book_id or "")==id
+    if self._chapter_nav_document==document and not checking then return end
+    self._chapter_nav_document=document
+    if checking then
+        self._progress_check_running=false
+        self._position_resolution_applying=false
+        self:_finish_auto_position_check(id,"chapter selected")
+        local fence=self._progress_write_fences and self._progress_write_fences[id]
+        local reason=fence and fence.reason
+        if reason=="remote_fetch_pending" or reason=="remote_fetch_unavailable" or reason=="remote_unavailable" then
+            self:_clear_progress_write_fence(id,"chapter selected")
+        end
+        self.sync:end_progress_sync("已选择阅读章节")
+    end
+    if checking or self._open_sync_timeout_task then self:_open_sync_close("chapter selected",false) end
+end
+
 function Plugin:_open_sync_close(reason, fallback)
+    if self._open_sync_toast then
+        StatusToast.close(self._open_sync_toast)
+        self._open_sync_toast=nil
+    end
     local dialog=self._open_sync_dialog
     self._open_sync_dialog=nil
     if dialog and UIManager:isWidgetShown(dialog) then pcall(UIManager.close,UIManager,dialog) end
@@ -30776,6 +30806,7 @@ function Plugin:_open_sync_close(reason, fallback)
 end
 
 function Plugin:_open_sync_begin(book_id,title)
+    if self.ui and self.ui.document and self._chapter_nav_document==self.ui.document then return false end
     if tostring(book_id or "")~="" then self._open_sync_book_id=tostring(book_id) end
     -- beta.5: opening reconciliation is never a blocking surface. The local
     -- page is immediately usable; this timer only bounds the transient status
@@ -30788,7 +30819,9 @@ function Plugin:_open_sync_begin(book_id,title)
     self._open_sync_explicit_reposition=false
     self._open_sync_started_at=monotonic_wall_time()
     local timeout=tonumber(Config.OPEN_SYNC_SOFT_TIMEOUT_SECONDS) or 6
-    self:_sync_notice("reading",math.max(2,math.floor(timeout+.5)))
+    local _,toast=self:_sync_notice("reading",math.max(2,math.floor(timeout+.5)))
+    self._open_sync_toast=toast
+    if self._open_sync_timeout_task then UIManager:unschedule(self._open_sync_timeout_task) end
     local generation=tonumber(HOME_SESSION.reader_session_generation or 0) or 0
     local task
     task=function()
@@ -31008,7 +31041,12 @@ function Plugin:_show_position_undo(actual_position)
 end
 
 function Plugin:ensure_read_report_progress(reason,automatic)
-    local prefs=self.store:preferences().sync or {}
+    local document=self.ui and self.ui.document
+    if automatic and reason~="manual_reset" and document and self._chapter_nav_document==document then return false end
+    if self._progress_check_running then
+        if not automatic then self:_sync_notice("reading") end
+        return false
+    end
     local r=self.sync:record()
     if not r then
         if not automatic then self:info(_("No matching MiuRead book is open.")) end
@@ -31040,11 +31078,15 @@ function Plugin:ensure_read_report_progress(reason,automatic)
         self:info("Wi-Fi 尚未恢复。\n\n本地阅读位置已保留。待报阅读时间会保留；联网后可继续确认进度。")
         return false
     end
-    if self._progress_check_running then
-        if not automatic then self:_sync_notice("reading") end
-        return false
+    local check
+    if automatic then
+        check={}
+        self._auto_position_check_token=check
     end
-
+    local function is_current()
+        return not check or (self._auto_position_check_token==check
+            and self.ui and self.ui.document==document and not reader_close_active())
+    end
     self._progress_check_running=true
     self.sync:begin_progress_sync(reason or "读取云端进度")
     if automatic~=true then self:_sync_notice("reading") end
@@ -31054,6 +31096,7 @@ function Plugin:ensure_read_report_progress(reason,automatic)
     if automatic==true then self:_set_progress_write_fence(id,"remote_fetch_pending") end
     local chapter_percent=math.floor((self.sync:local_ratio() or 0)*100+.5)
     local function local_failed(err,meta)
+        if not is_current() then return end
         self._progress_check_running=false
         local kind=tostring(meta and meta.error_kind or "position")
         local message
@@ -31067,7 +31110,7 @@ function Plugin:ensure_read_report_progress(reason,automatic)
             "kind=",kind,"reason=",tostring(err or "unknown"))
         if automatic and kind=="busy" and self.ui and self.ui.document then
             UIManager:scheduleIn(1.0,function()
-                if self.ui and self.ui.document then self:ensure_read_report_progress("mapping_retry",true) end
+                if is_current() then self:ensure_read_report_progress("mapping_retry",true) end
             end)
         elseif not automatic then
             self:info(message.."。\n\n不会把章节百分比直接当成整书进度上传。\n详细原因已写入同步诊断日志。")
@@ -31093,6 +31136,7 @@ function Plugin:ensure_read_report_progress(reason,automatic)
         -- _progress_check_running already coalesces duplicate requests.
         self:_save_progress_state(id,"checking","正在后台确认云端位置",localp,nil)
         local remote_started,remote_start_error=self.sync:remote(id,function(remote,remote_err)
+            if not is_current() then return end
             self._progress_check_running=false
             if not remote then
                 self:_save_progress_state(id,"remote_unavailable","暂时无法读取云端位置",localp,nil)
@@ -31105,12 +31149,12 @@ function Plugin:ensure_read_report_progress(reason,automatic)
             end
             if remote.conflict then
                 self:_save_progress_state(id,"source_conflict","云端两个来源的位置不一致",localp,nil)
-                self:on_remote_source_conflict(id,localp,remote,true,frozen_local)
+                self:on_remote_source_conflict(id,localp,remote,true,frozen_local,is_current)
                 return
             end
             self:_save_progress_state(id,"different","已取得云端位置，正在判断最新阅读事件",localp,tonumber(remote.percent))
-            self:on_remote_progress(id,localp,remote,true,frozen_local)
-        end,{raw_coordinate=true,update_cloud_anchor=false})
+            self:on_remote_progress(id,localp,remote,true,frozen_local,is_current)
+        end,{raw_coordinate=true,update_cloud_anchor=false,is_current=is_current})
         if remote_started==false then
             self._progress_check_running=false
             self:_set_progress_write_fence(id,"remote_fetch_unavailable")
@@ -31125,10 +31169,12 @@ function Plugin:ensure_read_report_progress(reason,automatic)
     end
 
     local started,resolve_error=self.sync:resolve_local_progress(function(local_position,local_err,meta)
+        if not is_current() then return end
         if not local_position then local_failed(local_err,meta); return end
         local localp=math.floor((tonumber(local_position.progress) or 0)+.5)
         self:_save_progress_state(id,"checking","正在读取云端位置",localp,nil)
         self.sync:remote(id,function(remote,remote_err)
+            if not is_current() then return end
             self._progress_check_running=false
             self._progress_remote_retries=self._progress_remote_retries or {}
             if not remote then
@@ -31138,7 +31184,7 @@ function Plugin:ensure_read_report_progress(reason,automatic)
                     self:_save_progress_state(id,"retrying","云端位置读取失败，准备重试",localp,nil)
                     self.sync:end_progress_sync("云端位置读取失败，等待重试")
                     UIManager:scheduleIn(2.5,function()
-                        if self.ui and self.ui.document then
+                        if is_current() then
                             self:ensure_read_report_progress("remote_progress_retry",true)
                         end
                     end)
@@ -31162,7 +31208,7 @@ function Plugin:ensure_read_report_progress(reason,automatic)
                 self:_save_progress_state(id,"source_conflict","云端两个来源的位置不一致",localp,webp or agentp)
                 self.sync.state="verification_required"
                 self.sync.last_stage="正在自动解析云端位置来源"
-                self:on_remote_source_conflict(id,localp,remote,automatic==true,local_position)
+                self:on_remote_source_conflict(id,localp,remote,automatic==true,local_position,is_current)
                 return
             end
             local remotep=math.floor((tonumber(remote.percent) or 0)+.5)
@@ -31192,12 +31238,13 @@ function Plugin:ensure_read_report_progress(reason,automatic)
             self:_save_progress_state(id,"different","检测到本机与云端位置不同",localp,remotep)
             self.sync.state="verification_required"
             self.sync.last_stage="正在自动解析最新阅读位置"
-            self:on_remote_progress(id,localp,remote,automatic==true,local_position)
-        end)
+            self:on_remote_progress(id,localp,remote,automatic==true,local_position,is_current)
+        end,{is_current=is_current})
     end,{
         precise=true,
         prepare_catalog=true,
         on_stage=function(stage,detail)
+            if not is_current() then return end
             if stage=="mapping_preparing" then
                 self:_save_progress_state(id,"mapping_preparing","正在后台准备完整章节信息",chapter_percent,nil)
                 self.sync.last_stage="正在后台准备完整章节信息"
@@ -31648,11 +31695,22 @@ function Plugin:_verify_progress_submission(book_id,submitted_position,options,c
                     and tostring(remote and remote.position_basis or ""):find("unresolved",1,true) then
                     meta.reason="remote_position_unresolved"; meta.unresolved=true
                 end
+                local origin="unknown"
+                if remote and (remote.app_id or remote.install_id) then
+                    local credentials=require("miuread.shelf_client").credentials(self.store:auth())
+                    if credentials then
+                        local other=require("miuread.eink_client").other_progress_device(remote,credentials)
+                        origin=other and "other_device" or "same_device"
+                    end
+                end
                 logger.info("[MiuRead][ProgressVerify]","book=",book_id,"attempt=",tostring(attempt),
                     "submitted_chapter=",tostring(submitted_position.chapter_uid or "-"),
                     "submitted_co=",tostring(target_co or "-"),
                     "remote_chapter=",tostring(remote and remote.chapter_uid or "-"),
                     "remote_co=",tostring(remote_co or "-"),
+                    "submitted_book_version=",tostring(submitted_position.book_version or "-"),
+                    "remote_book_version=",tostring(remote and remote.version or "-"),
+                    "remote_origin=",origin,
                     "remote_updated=",tostring(remote_updated>0 and remote_updated or "-"),
                     "submitted_at=",tostring(submitted_at),
                     "reason=",tostring(meta.reason or "-"),"matched=",tostring(matched==true))
@@ -31668,9 +31726,7 @@ function Plugin:_verify_progress_submission(book_id,submitted_position,options,c
                 else
                     -- A newer reading on another device does not confirm this
                     -- request. Preserve the submitted snapshot for reconciliation.
-                    local credentials=require("miuread.shelf_client").credentials(self.store:auth())
-                    if remote and credentials and require("miuread.eink_client").other_progress_device(remote,credentials)
-                        and tostring(remote.chapter_uid or "")~=""
+                    if origin=="other_device" and tostring(remote.chapter_uid or "")~=""
                         and remote_co~=nil and remote_co>=0 and remote_updated>submitted_at
                         and not tostring(remote.position_basis or ""):find("unresolved",1,true)
                         and meta.reason~="stale_remote" then
@@ -32081,6 +32137,8 @@ function Plugin:_use_remote_position(id,localp,remote,options)
     options=type(options)=="table" and options or {}
     local automatic=options.automatic==true
     local callback=type(options.callback)=="function" and options.callback or function() end
+    local is_current=options.is_current or function() return true end
+    if not is_current() then return false end
     -- A cloud jump may complete after the reader has produced another local
     -- event. Freeze the original transaction identity before navigation.
     local pending,allow_remote,start_session=self:_pending_progress_for_remote(id,remote)
@@ -32117,7 +32175,9 @@ function Plugin:_use_remote_position(id,localp,remote,options)
     local chapter_xpointer_retry=false
     local function verify_jump()
         UIManager:scheduleIn(.9,function()
+            if not is_current() then return end
             local started=self.sync:resolve_local_progress(function(actual_position,position_error)
+                if not is_current() then return end
                 if not actual_position then
                     local approximate=self.sync:local_position()
                     local approx_uid=tostring(type(approximate)=="table" and approximate.chapter_uid or "")
@@ -32290,7 +32350,7 @@ function Plugin:_use_remote_position(id,localp,remote,options)
     return true
 end
 
-function Plugin:on_remote_source_conflict(id,localp,remote,automatic,local_position)
+function Plugin:on_remote_source_conflict(id,localp,remote,automatic,local_position,is_current)
     local web,agent=remote and remote.web or nil,remote and remote.agent or nil
     local wt=tonumber(web and web.updated_at or 0) or 0
     local at=tonumber(agent and agent.updated_at or 0) or 0
@@ -32310,10 +32370,12 @@ function Plugin:on_remote_source_conflict(id,localp,remote,automatic,local_posit
     logger.warn("[MiuRead][PositionResolve] cloud source conflict auto-resolved",
         "book=",tostring(id),"reason=",reason,"source=",tostring(selected.source or "-"),
         "web_updated=",tostring(wt),"agent_updated=",tostring(at))
-    return self:on_remote_progress(id,localp,selected,automatic,local_position)
+    return self:on_remote_progress(id,localp,selected,automatic,local_position,is_current)
 end
 
-function Plugin:on_remote_progress(id,localp,remote,automatic,local_position)
+function Plugin:on_remote_progress(id,localp,remote,automatic,local_position,is_current)
+    is_current=is_current or function() return true end
+    if not is_current() then return false end
     id=tostring(id or "")
     local session=(self:_persisted_sessions()[id]) or self.store:session(id) or {}
     local state=type(session.position_state)=="table" and session.position_state or {}
@@ -32414,10 +32476,12 @@ function Plugin:on_remote_progress(id,localp,remote,automatic,local_position)
         end
 
         local function apply_remote(resolved_remote)
+            if not is_current() then return false end
             resolved_remote=type(resolved_remote)=="table" and resolved_remote or remote
             self:_remember_position_rollback(id,local_position)
             self._position_resolution_applying=true
-            return self:_use_remote_position(id,localp,resolved_remote,{automatic=automatic,local_position=local_position,reason=reason,callback=function(ok,actual_position,failure_meta)
+            return self:_use_remote_position(id,localp,resolved_remote,{automatic=automatic,local_position=local_position,reason=reason,is_current=is_current,callback=function(ok,actual_position,failure_meta)
+                if not is_current() then return end
                 self._position_resolution_applying=false
                 if ok then
                     self:_clear_progress_write_fence(id,"remote_position_verified")
@@ -37174,6 +37238,8 @@ function Plugin:onReaderReady()
     if not preserve_session then
         HOME_SESSION.reader_session_generation=(tonumber(HOME_SESSION.reader_session_generation) or 0)+1
         self._position_resolution_contexts={}
+        self._chapter_nav_document=nil
+        self._auto_position_check_token=nil
         self._auto_position_check_active=false
         self._auto_position_check_book_id=nil
         self._auto_position_check_user_interacted=false

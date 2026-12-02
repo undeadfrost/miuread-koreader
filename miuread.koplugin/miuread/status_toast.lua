@@ -190,8 +190,8 @@ end
 local M = {blocked = false}
 local active_toast = nil
 
-function M.close()
-    if active_toast then
+function M.close(expected)
+    if active_toast and (expected==nil or expected==active_toast) then
         local toast=active_toast
         active_toast=nil
         pcall(toast._close,toast)

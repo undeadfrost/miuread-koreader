@@ -2540,6 +2540,7 @@ function Sync:remote(book_id, callback, options)
         position.position_basis,position.offset_basis="eink_utf16","eink_utf16"
         return position
     end, function(result)
+        if options.is_current and not options.is_current() then return end
         local now_record=self:record()
         if not detached and (generation_snapshot~=tonumber(self.record_generation or 0)
             or not now_record or tostring(now_record.book.book_id or "")~=tostring(book_id or "")

@@ -236,7 +236,7 @@ assert(repair_record.image_summary.required_missing==0 and not repair_state.onli
 -- locally open EPUB contains only one of its chapters.
 local current="/internal/book/1-online.epub"
 local snapshot,display={}
-local toc={store={}}
+local toc={store={},ui={document={file=current}}}
 setmetatable(toc,{__index=plugin})
 function toc.store:auth() return {login_session_id="session"} end
 function toc.store:chapter_variant() end
@@ -269,10 +269,11 @@ local toc_env={
     ReaderTocDialog={show=function(opts) display=opts.items;return true end},
 }
 slice(path,"function Plugin:_remember_online_toc(","function Plugin:_show_reader_toc(",toc_env)
+slice(path,"function Plugin:_supersede_open_progress_for_chapter(","function Plugin:_open_sync_close(",toc_env)
 local view={path=current,book_id="one",book_record={},book={bookId="one"},current_uid="1"}
 assert(toc:_show_online_reader_toc(view))
 assert(#display==4 and not display[1].callback and display[2].current and display[3].depth==2)
-assert(display[4].callback() and toc.target=="3")
+assert(display[4].callback() and toc.target=="3" and toc._chapter_nav_document==toc.ui.document)
 assert(toc:_show_online_reader_toc(view) and toc.fetches==1)
 toc.file="/different/document.epub"
 assert(not display[3].callback() and toc.target=="3")
