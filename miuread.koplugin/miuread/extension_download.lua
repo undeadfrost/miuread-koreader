@@ -127,7 +127,7 @@ function M.build_sources(url,network,mirrors,routes)
         return {{key="direct",label="GitHub 官方",url=url,index=1,mode="direct"}}
     end
     if mode=="custom" then return custom_route and {custom_route} or {} end
-    local route_key=mode:match("^route:(.+)$")
+    local route_key=mode~="route:git_zh" and mode:match("^route:(.+)$")
     if route_key then
         for _,route in ipairs(configured) do if route.key==route_key then return {route} end end
         return {}
@@ -240,6 +240,15 @@ local function progress_writer(task_dir,spec,total_sources)
         }
         U.atomic_write(progress_path,Json.encode(payload),true)
     end
+end
+
+function M.cancel_transport(task_dir)
+    local pid=read_number(task_dir.."/transport.pid")
+    if not pid or pid<=1 or not process_alive(pid) then return false end
+    local cmdline=U.read_file("/proc/"..tostring(math.floor(pid)).."/cmdline",true) or ""
+    if not cmdline:find(task_dir.."/source-",1,true) then return false end
+    os.execute("kill "..tostring(math.floor(pid)).." >/dev/null 2>&1")
+    return true
 end
 
 local function write_transport_script(task_dir,route,target,resume,connect_timeout,stall_seconds)
@@ -486,7 +495,7 @@ function M.run(store,task_dir,spec)
     spec=type(spec)=="table" and spec or {}
     if not ensure_dir(task_dir) then return {ok=false,error="无法创建扩展下载目录",kind="task_storage"} end
     local package_path=task_dir.."/package.zip"
-    local sources=M.build_sources(spec.url,spec.network,spec.mirrors,spec.routes)
+    local sources=spec.sources or M.build_sources(spec.url,spec.network,spec.mirrors,spec.routes)
     if #sources==0 then return {ok=false,error="没有可用扩展下载源",kind="no_source"} end
     local attempts={}
     local expected=tonumber(spec.size or 0) or 0
@@ -532,13 +541,16 @@ function M.run(store,task_dir,spec)
         -- packages and meaningful partials use curl. A checkpoint may seed a
         -- later route only for this exact same official asset; the original
         -- route-local checkpoint is never destroyed by that copy.
-        if existing==0 and not (curl_available and expected>=LARGE_FILE_BYTES) then
+        if not curl_available or (existing==0 and not spec.prefer_curl and expected<LARGE_FILE_BYTES) then
+            -- The Lua transport starts at byte zero. With no curl available,
+            -- a saved partial must not suppress the only usable transport.
+            if existing>0 then os.remove(part) end
             local http=Http:new(store)
             logger.info("[MiuRead][ExtensionDownload] source start","source=",route.key,"transport=koreader_http","index=",tostring(index),"total=",tostring(#sources))
             publish(0,route,"koreader_http",true,"正在尝试 "..route.label,index)
             local called,result=pcall(function()
                 return http:download_to_file(route.url,part,{
-                    auth=false,retries=0,redirects=10,timeout={math.max(8,tonumber(Config.EXTENSION_CONNECT_TIMEOUT_SECONDS) or 20),6*60*60},integrity_attempts=1,preserve_partial=true,
+                    auth=false,retries=0,redirects=10,timeout={tonumber(spec.connect_timeout) or tonumber(Config.EXTENSION_CONNECT_TIMEOUT_SECONDS) or 20,6*60*60},integrity_attempts=1,preserve_partial=true,
                     on_chunk=function(bytes) publish(bytes,route,"koreader_http",false,"",index) end,
                     heartbeat_seconds=1,heartbeat_bytes=256*1024,
                 })

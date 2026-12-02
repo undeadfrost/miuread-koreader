@@ -128,12 +128,6 @@ local function command_ok(rc)
     return rc==true or rc==0
 end
 
-local function file_bytes(path)
-    local data=U.read_file(path,true)
-    if type(data)~="string" then return nil end
-    return data
-end
-
 local function update_artifact_kind(path)
     local name=tostring(path or ""):match("([^/]+)$") or ""
     if name:match("^stage%-") then return "stage" end
@@ -319,63 +313,56 @@ function Updater:check()
     return nil,errors[#errors] or "无法读取更新清单"
 end
 
-local function curl_download(url,path)
-    local cmd="curl -L --fail --silent --show-error --connect-timeout 20 --max-time 180 -o "
-        ..U.shell_quote(path).." "..U.shell_quote(url).." 2>/dev/null"
-    logger.info("[MiuRead][Updater] curl fallback download",url)
-    return command_ok(os.execute(cmd))
+local function package_identity(manifest)
+    local sha=tostring(manifest.sha256 or ""):lower():gsub("%s+","")
+    if #sha~=64 or not sha:match("^[a-f0-9]+$") then return nil end
+    return sha
 end
 
-local function download_one(self,url,path)
-    os.remove(path)
-    local ok,data=pcall(function()
-        return self.http:download(url,{auth=false,retries=2,redirects=10,timeout={20,150}})
-    end)
-    if ok and type(data)=="string" and #data>0 then
-        local wrote,err=U.atomic_write(path,data,true)
-        if not wrote then return nil,err or "无法保存更新包" end
-        return true
-    end
-    logger.warn("[MiuRead][Updater] Lua download unavailable or empty; using curl",url,tostring(data))
-    if curl_download(url,path) then return true end
-    return nil,tostring(data or "下载失败")
+function Updater:transfer_dir(manifest)
+    local sha=package_identity(manifest)
+    return sha and self.store.updates_dir.."/transfer-"..sha or nil
+end
+
+function Updater:cancel_download(manifest)
+    local task_dir=self:transfer_dir(manifest)
+    if task_dir then require("miuread.extension_download").cancel_transport(task_dir) end
 end
 
 function Updater:download(m)
     local pending=self.store:update_state()
     if pending.pending then error("上次更新尚未确认，请完整重启 KOReader 后再更新") end
+    local task_dir=self:transfer_dir(m)
+    if not task_dir then error("更新清单缺少有效 SHA-256") end
     self:_cleanup_update_artifacts()
+
     local urls=package_urls(m)
     if #urls==0 then error("更新包地址无效") end
-    local p=self.store.updates_dir.."/miuread-"..U.id_name(m.version)..".zip"
-    local expected=tostring(m.sha256 or ""):lower():gsub("%s+","")
-    if expected=="" then error("更新清单缺少 SHA-256") end
-    local expected_size=tonumber(m.size or m.bytes or m.package_size)
-    local last_error="下载失败"
-
+    local sources={}
     for index,url in ipairs(urls) do
-        local downloaded,err=download_one(self,url,p)
-        local raw=downloaded and file_bytes(p) or nil
-        if type(raw)=="string" and #raw>0 then
-            if expected_size and expected_size>0 and #raw~=expected_size then
-                last_error="更新包大小不符"
-                logger.warn("[MiuRead][Updater] size mismatch",url,"expected=",tostring(expected_size),"actual=",tostring(#raw))
-            else
-                local actual=Digests.sha256(raw):lower()
-                if actual==expected then
-                    logger.info("[MiuRead][Updater] package downloaded",
-                        "source=",tostring(index),"bytes=",tostring(#raw),"version=",tostring(m.version))
-                    return p
-                end
-                last_error="更新包校验失败"
-                logger.warn("[MiuRead][Updater] sha256 mismatch",url)
-            end
-        else
-            last_error=err or "更新包下载失败或文件为空"
-        end
-        os.remove(p)
+        local host=url:match("^https://([^/]+)") or "下载线路"
+        sources[#sources+1]={url=url,key=Digests.sha256(url):sub(1,20),label=host,index=index,
+            preferred=index==1,mode=index==1 and "direct" or "prefix"}
     end
-    error(last_error)
+    local download=require("miuread.extension_download")
+    local result=download.run(self.store,task_dir,{
+        url=urls[1],sources=sources,repo="miuread",size=m.size or m.bytes or m.package_size,
+        sha256=package_identity(m),prefer_curl=true,connect_timeout=8,stall_seconds=35,
+    })
+    if not result.ok then
+        local last=result.attempts and result.attempts[#result.attempts]
+        local detail=last and (last.label.." "..tostring(last.error or last.kind)) or ""
+        local message=result.waiting_network and "更新下载未完成。恢复联网后可重试，若有断点将继续下载。"
+            or (result.error or "所有下载线路均失败")
+        error(message..(detail~="" and "\n"..detail or ""),0)
+    end
+    local path=self.store.updates_dir.."/miuread-"..U.id_name(m.version)..".zip"
+    local moved,err=os.rename(result.path,path)
+    if not moved then error("无法保存已校验的更新包："..tostring(err),0) end
+    U.remove_tree(task_dir)
+    logger.info("[MiuRead][Updater] package downloaded","source=",result.route_key,
+        "bytes=",result.bytes,"version=",tostring(m.version))
+    return path
 end
 
 local function safe_relative(rel)

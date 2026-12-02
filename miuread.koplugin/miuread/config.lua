@@ -1,6 +1,6 @@
 local C = {
     NAME = "觅阅 · 微信读书助手",
-    VERSION = "6.8.0-beta.13",
+    VERSION = "6.8.0-beta.14",
     SCHEMA = 136,
     MIN_SUPPORTED_SCHEMA = 113,
     PLUGIN_DIR = "miuread.koplugin",
@@ -39,12 +39,9 @@ local C = {
         "https://ghproxy.net/",
     },
 
-    -- beta.15 extension packages keep GitHub Releases as the source of truth, but
-    -- large bytes may travel through a faster domestic route. The GitHub Chinese
-    -- community mirror is the preferred download route; every route is still
-    -- checked against the official asset size / digest before installation.
+    -- These routes transport the same GitHub Release asset. The old
+    -- mirrors.git-zh.com host replacement currently returns 404 for Releases.
     EXTENSION_DOWNLOAD_ROUTES = {
-        { key = "git_zh", label = "GitHub 中文社区", mode = "replace_host", base = "https://mirrors.git-zh.com", preferred = true },
         { key = "direct", label = "GitHub 官方", mode = "direct" },
         { key = "ghfast", label = "ghfast", mode = "prefix", base = "https://ghfast.top/" },
         { key = "gh_proxy", label = "gh-proxy", mode = "prefix", base = "https://gh-proxy.com/" },
@@ -56,7 +53,7 @@ local C = {
     EXTENSION_STALL_SECONDS = 90,
     EXTENSION_PROBE_BYTES = 128 * 1024,
     -- Large-package route probing is deliberately bounded. Probe only the
-    -- three most useful routes (GitHub 中文社区 / GitHub 官方 / ghfast) so
+    -- first three routes so
     -- testing a slow proxy never adds a minute before a real transfer starts.
     EXTENSION_PROBE_MAX_ROUTES = 3,
     EXTENSION_PROBE_CONNECT_TIMEOUT_SECONDS = 4,

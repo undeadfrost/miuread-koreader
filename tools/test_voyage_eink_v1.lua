@@ -190,7 +190,7 @@ local archive_failure_status
 local expire_once=true
 function http:request(opt)
     called[#called+1]=opt
-    assert(opt.redirects==0 and opt.auth==false and opt.max_response_bytes==8*1024*1024)
+    assert(opt.redirects==0 and opt.auth==false and opt.max_response_bytes==64*1024*1024)
     if opt.url=="https://res.weread.qq.com/wrepub/chapter.tar" then
         assert(opt.headers and opt.headers.accessToken)
         if expire_once then expire_once=false; return "",401,{} end

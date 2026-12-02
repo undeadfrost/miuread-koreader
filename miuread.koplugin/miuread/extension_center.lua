@@ -349,7 +349,7 @@ local function classify_github_error(err)
         return "rate_limited","GitHub 请求过于频繁，请稍后再试"
     end
     if err:lower():find("timeout",1,true) or err:find("timed out",1,true) then
-        return "timeout","连接 GitHub 超时"
+        return "timeout","查询 GitHub 扩展信息超时"
     end
     if err:find("Could not resolve",1,true) or err:find("Failed to connect",1,true) then
         return "network","无法连接 GitHub"
@@ -679,6 +679,7 @@ local function network_mode_label(plugin)
     local value=extension_network(plugin)
     if value.mode=="direct" then return "GitHub 官方" end
     if value.mode=="custom" then return "自定义镜像" end
+    if value.mode=="route:git_zh" then return "自动（推荐）" end
     local route=value.mode:match("^route:(.+)$")
     if route then return route_label(route) end
     local index=value.mode:match("^mirror:(%d+)$")
@@ -1959,10 +1960,12 @@ local function repo_detail_rows(plugin,repo,info,release,fallback,stale)
     end
     local ambiguous_release=type(catalog_candidates)=="table" and #catalog_candidates>1
         and catalog_source_error=="最新 Release 有多个同等候选安装包，需要选择"
-    local auto_allowed=(catalog_source~=nil or ambiguous_release)
+    local auto_allowed=not stale and (catalog_source~=nil or ambiguous_release)
         and (info.archived~=true or fallback.allow_archived_install==true)
         and (not compatibility or compatibility.installable==true)
-    local block_reason=compatibility and compatibility.block_reason or catalog_source_error or "没有找到可安全自动安装的插件包"
+    local block_reason=compatibility and compatibility.block_reason
+        or (stale and "GitHub 扩展版本信息无法获取，请联网重试")
+        or catalog_source_error or "没有找到可安全自动安装的插件包"
 
     if installed then
         local open_row=native_open_row(plugin,installed)
@@ -2043,6 +2046,35 @@ local function repo_detail_rows(plugin,repo,info,release,fallback,stale)
     return prioritize_extension_rows(rows)
 end
 
+local function pinned_catalog_install(plugin,repo)
+    local entry=known_repo(repo)
+    if not entry then return nil end
+    local compatibility=Compat.evaluate(entry,plugin)
+    if compatibility.installable~=true then return nil end
+    local cache=meta_cache_get(plugin,repo,true)
+    if cache and cache.release then
+        local source=Catalog.release_package_source(entry,cache.release,compatibility.arch)
+        if source and #tostring(source.sha256 or "")==64 then
+            return source,cache.repo_info,cache.release
+        end
+    end
+    local source=Catalog.package_source(entry,compatibility.arch)
+    if source then return source,{},nil end
+end
+
+local function offer_pinned_install(plugin,repo)
+    local source,info,release=pinned_catalog_install(plugin,repo)
+    if not source then return false end
+    local version=tostring(source.version or "")
+    if version=="" then version=tostring(source.asset_name or "目录版本") end
+    UIManager:show(ConfirmBox:new{
+        text="暂时无法查询 GitHub 上的最新版本。可使用已核对 SHA-256 的安装包："..version.."。",
+        ok_text="安装此版本",cancel_text="取消",
+        ok_callback=function() install_repo(plugin,repo,info,release,source) end,
+    })
+    return true
+end
+
 local function repo_detail(plugin,repo,fallback,force)
     repo=canonical_repo(repo)
     if not valid_repo(repo) then plugin:info("GitHub 仓库地址无效") return end
@@ -2062,6 +2094,7 @@ local function repo_detail(plugin,repo,fallback,force)
         local info=type(value)=="table" and value.info or nil
         local err=worker_error or (type(value)=="table" and value.error or nil)
         if not info then
+            if offer_pinned_install(plugin,repo) then return end
             local stale=meta_cache_get(plugin,repo,true)
             if stale then
                 show_menu(plugin,"扩展 · "..display_repo_name(stale.repo_info,fallback),repo_detail_rows(plugin,repo,stale.repo_info,stale.release,fallback,true))
@@ -2307,7 +2340,7 @@ local function center_about(plugin)
     plugin:info(
         "觅阅扩展中心 · "..tostring(Config.VERSION).."\n\n"
         .."“觅阅推荐”是面向中文 KOReader 用户的人工精选；“社区热门”和“搜索扩展”仍直接使用 GitHub 社区结果，不会因为觅阅没有推荐某个项目而把它隐藏。\n\n"
-        .."GitHub 官方近期正式 Release 决定版本和正式安装包；觅阅推荐只提供信任、兼容性和安装规则，不再把目录中曾验证过的版本当成最新版。GitHub 中文社区是自动模式的首选下载通道，GitHub 官方与现有代理作为后备；所有通道只传输同一个正式 ZIP。大文件会做有界线路探测，并优先继续已有断点。\n\n"
+        .."GitHub 官方近期正式 Release 决定版本和正式安装包；觅阅推荐只提供信任、兼容性和安装规则，不再把目录中曾验证过的版本当成最新版。自动选择 GitHub 官方或可用代理线路；所有通道只传输同一个正式 ZIP。大文件会做有界线路探测，并优先继续已有断点。\n\n"
         .."下载慢不会因为短时间低速被判失败；大文件使用可恢复下载，网络中断后保留进度。文件完成后先核对官方大小与 SHA-256（可用时），再交给 KOReader Archiver 检查 ZIP、路径、插件结构、体积、剩余空间和 CPU/ELF 兼容性。社区扩展只要能从官方 Release 唯一确定插件 ZIP 与安装目录，也可以直接安装；源码 ZIP 只有在官方 Release 确认没有可用安装包且 GitHub Contents API 已证明源码本身是完整插件时才允许使用。\n\n"
         .."安装使用临时切换与恢复记录，失败或异常中断会优先保住旧插件；阅读进度、阅读结束和批注等关键云端写入会临时让后台书籍/插件下载让路，完成后继续断点。第三方扩展由其作者维护，安装、更新或卸载后请完整重启 KOReader。"
     )
@@ -2592,6 +2625,7 @@ local function install_managed_repo(plugin,item,mode)
             end,function(value,worker_error)
                 local remote=type(value)=="table" and value.remote or nil
                 if not remote then
+                    if not is_update and offer_pinned_install(plugin,item.repo) then return end
                     local _,message=classify_github_error(worker_error or (type(value)=="table" and value.error or nil))
                     plugin:info(message.."。\n\n没有改用未经确认的安装包。")
                     return
@@ -2798,6 +2832,11 @@ function M.install_catalog_id(plugin,id)
     end,function(value,worker_error)
         local remote=type(value)=="table" and value.remote or nil
         if not remote then
+            local source,info,release=pinned_catalog_install(plugin,entry.repo)
+            if source then
+                plugin:toast("GitHub 查询失败，使用已校验的目录版本 "..tostring(source.version or ""),3)
+                return install_repo(plugin,entry.repo,info,release,source)
+            end
             local _,message=classify_github_error(worker_error or (type(value)=="table" and value.error or nil))
             local failure=message.."。\n\n当前锁屏设置没有改变。"
             notify_install_failed(plugin,entry.repo,failure)

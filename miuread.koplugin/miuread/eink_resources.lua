@@ -5,8 +5,11 @@ local Codec=require("miuread.codec")
 local M={}
 
 local RESOURCE_URL_LIMIT=8192
-local ARCHIVE_LIMIT=8*1024*1024
-local EXPANDED_LIMIT=16*1024*1024
+-- Transfers stream into a file. Extraction keeps only one validated
+-- entry in memory, so raising the aggregate budget does not grow that buffer.
+local ARCHIVE_LIMIT=64*1024*1024
+local EXPANDED_LIMIT=96*1024*1024
+local IMAGE_LIMIT=8*1024*1024
 local ENTRY_LIMIT=256
 local ORIGIN="https://i.weread.qq.com"
 
@@ -105,7 +108,13 @@ function M.download(client,source,path,opt)
                 if opt.yield then opt.yield("images") end
                 if opt.activity then opt.activity("image_archive_download",{bytes=bytes}) end
             end
-            local _,status,headers=client.http:request(options)
+            local ok,response,status,headers=pcall(client.http.request,client.http,options)
+            if not ok then
+                if tostring(response):find("download exceeds configured size limit",1,true) then
+                    error("E-Ink 插图归档过大："..tostring(response),0)
+                end
+                error(response,0)
+            end
             if credentials and status==401 then error(Http.auth_error_message(401),0) end
             return status,headers
         end
@@ -144,9 +153,12 @@ function M.read(path,root,opt)
             if entry.mode=="file" then
                 local size=tonumber(entry.size)
                 local name=entry.path
-                if not size or size<0 or size>ARCHIVE_LIMIT or size>EXPANDED_LIMIT-total
-                    or type(name)~="string" or #name>RESOURCE_URL_LIMIT or seen[name] then
+                if not size or size<0 or type(name)~="string" or #name>RESOURCE_URL_LIMIT or seen[name] then
                     error("E-Ink 插图归档条目无效",0)
+                end
+                if size>IMAGE_LIMIT then error("E-Ink 单张插图超过上限 "..IMAGE_LIMIT.." 字节",0) end
+                if size>EXPANDED_LIMIT-total then
+                    error("E-Ink 插图解包总量超过上限 "..EXPANDED_LIMIT.." 字节",0)
                 end
                 seen[name]=true
                 total=total+size

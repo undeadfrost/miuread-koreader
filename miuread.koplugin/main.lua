@@ -1587,7 +1587,7 @@ function Plugin:_pump_finished_status(force)
         self:_schedule_finished_status(status:retry_delay())
         return false
     end
-    if self:_network_radio_hint()==false then self:_schedule_finished_status(60); return false end
+    if not self:_network_background_ready() then self:_schedule_finished_status(60); return false end
     local started=status:pump(function(mode,book_id,finished)
         local auth=U.copy(self.store:auth())
         local api_mode=require("miuread.api_transport").preference(self.store)
@@ -1752,6 +1752,7 @@ function Plugin:_request_catalog(book,label,on_ready,options)
         local child_auth,auth_changed=child_store:snapshot()
         return {request_ok=request_ok,rows=request_ok and rows or nil,
             toc=request_ok and catalog._miuread_toc_entries or nil,
+            pdf=request_ok and require("miuread.eink_pdf").is_book(catalog.book or catalog) or false,
             error=not request_ok and tostring(catalog) or nil,auth=child_auth,auth_changed=auth_changed,
             progress=progress,progress_failed=progress_failed}
     end,function(result)
@@ -1772,7 +1773,7 @@ function Plugin:_request_catalog(book,label,on_ready,options)
             return
         end
         if on_ready then
-            on_ready(type(payload.rows)=="table" and payload.rows or {},payload.progress,payload.progress_failed,payload.toc)
+            on_ready(type(payload.rows)=="table" and payload.rows or {},payload.progress,payload.progress_failed,payload.toc,payload.pdf)
         end
     end,{
         context=options.context,timeout=tonumber(options.timeout) or 45,silent=options.silent,on_cancel=options.on_cancel,
@@ -1786,7 +1787,8 @@ function Plugin:_wait_for_network(label,callback,options)
     options=options or {}
     self._network_wait_tokens=self._network_wait_tokens or {}
     label=tostring(label or "default")
-    local token=(tonumber(self._network_wait_tokens[label]) or 0)+1
+    local token=(self._network_wait_sequence or 0)+1
+    self._network_wait_sequence=token
     self._network_wait_tokens[label]=token
     local started=os.time()
     local minimum=math.max(0,tonumber(options.minimum_delay) or 0)
@@ -1802,7 +1804,8 @@ function Plugin:_wait_for_network(label,callback,options)
         -- to a stable connected phase only after a short extra grace period.
         if state.online==true then return true end
         local phase=tostring(state.network_phase or "")
-        if state.connected==true and phase=="connected" and elapsed>=minimum+2 then return true end
+        if state.online==nil and state.connected==true and phase=="connected"
+            and elapsed>=minimum+2 then return true end
         return false
     end
     local function check()
@@ -5213,6 +5216,10 @@ function Plugin:_home_freeze_for_suspend()
     if self.annotation_async then self.annotation_async:cancel("device suspended") end
     if self.updater_async then
         self.updater_async:cancel("device suspended")
+        if self._update_download_manifest then
+            self.updater:cancel_download(self._update_download_manifest)
+            self._update_download_manifest=nil
+        end
         self._auto_update_check_running=false
     end
     if self.sync_summary_async then self.sync_summary_async:cancel("device suspended") end
@@ -7714,6 +7721,7 @@ function Plugin:_remember_wifi_suspend_intent(source)
 end
 
 function Plugin:_network_background_ready()
+    if HOME_SESSION.resume_network_pending then return false,"network_recovering" end
     local health=require("miuread.network_health").snapshot()
     if health.state=="recovering" and tonumber(health.age or 0)<55 then
         return false,"network_recovering"
@@ -7772,8 +7780,8 @@ function Plugin:_wifi_schedule_reconcile(source,want_on,options)
         UIManager:scheduleIn(delay,function()
             if generation~=self._wifi_reconcile_generation then return end
             local state=self:_wifi_refresh_state(tostring(source or "toggle").."+"..tostring(delay))
-            local linked=state.network_phase=="connected"
-                or (state.connected==true and state.online==true)
+            local linked=state.connected==true and (state.online==true
+                or (state.online==nil and state.network_phase=="connected"))
             if want_on==true and linked then
                 require("miuread.network_health").note_success("wifi-reconcile")
                 self._wifi_reconcile_generation=generation+1
@@ -7805,8 +7813,14 @@ function Plugin:_wifi_resume_recover(source)
 
     local radio,connected=self:_wifi_state_snapshot(NetworkMgr)
     if connected==true then
-        require("miuread.network_health").note_success("resume_already_connected")
-        self:_wifi_refresh_state(tostring(source or "resume")..":already_connected")
+        local state=self:_wifi_refresh_state(tostring(source or "resume")..":already_connected")
+        if state.online==true or (state.online==nil and state.network_phase=="connected") then
+            require("miuread.network_health").note_success("resume_already_connected")
+        else
+            self:_wifi_schedule_reconcile(source,true,{
+                delays={.8,3,6,12,24,40,48},fail_on_timeout=true,notify=true,
+            })
+        end
         return true,"already_connected"
     end
 
@@ -7815,7 +7829,8 @@ function Plugin:_wifi_resume_recover(source)
         if completed then return end
         completed=true
         local state=self:_wifi_refresh_state(tostring(source or "resume")..":connected")
-        if state.connected==true and (state.online==true or state.network_phase=="connected") then
+        if state.connected==true and (state.online==true
+            or (state.online==nil and state.network_phase=="connected")) then
             require("miuread.network_health").note_success("resume_connectivity_check")
         end
     end
@@ -26263,7 +26278,14 @@ function Plugin:_open_eink_book_online(book,auth_retried,choose_chapter)
         end
         return self:download(book,{annotations=false,chapter_uid=uid,read_online=true,resume_position=resume_position},true)
     end
-    return self:_request_catalog(book,"eink-open-book",function(rows,progress,progress_failed,toc)
+    return self:_request_catalog(book,"eink-open-book",function(rows,progress,progress_failed,toc,pdf)
+        if pdf then
+            local original=U.copy(book)
+            original.format="pdf"
+            local details=original.bookInfo or original.book
+            if type(details)=="table" then details.format="pdf" end
+            return self:_open_eink_book_online(original,auth_retried,false)
+        end
         local id=tostring(book.bookId or book.book_id or "")
         self:_remember_online_toc(id,rows,toc)
         if choose_chapter then
@@ -34164,9 +34186,11 @@ function Plugin:_present_update(manifest,automatic)
         end
         if self.updater_async:busy() then self:toast("更新任务正在进行",2); return end
         self:status_toast("更新","正在后台下载并校验安装包……",4)
+        self._update_download_manifest=manifest
         local started,err=self.updater_async:run("update-download",function()
             return self.updater:download(manifest)
         end,function(result)
+            self._update_download_manifest=nil
             if not result or result.ok~=true or tostring(result.value or "")=="" then
                 self:info("更新下载失败：\n"..tostring(result and result.error or "后台下载失败"))
                 return
@@ -34178,8 +34202,8 @@ function Plugin:_present_update(manifest,automatic)
                 if ok then self:_after_update_installed(manifest)
                 else self:info("更新失败：\n"..tostring(install_err)) end
             end)
-        end,210)
-        if not started then self:info("无法启动更新下载：\n"..tostring(err or "后台任务不可用")) end
+        end,0)
+        if not started then self._update_download_manifest=nil; self:info("无法启动更新下载：\n"..tostring(err or "后台任务不可用")) end
     end})
 end
 function Plugin:_run_update_check(automatic,on_done)
@@ -37510,7 +37534,8 @@ end
 
 function Plugin:onScreenResize() return self:onSetDimensions() end
 function Plugin:onRotation() return self:onSetDimensions() end
-function Plugin:onNetworkConnected()
+function Plugin:_schedule_network_restored(source)
+    source=source or "network_restored"
     -- KOReader may announce this before Kindle wifid has an IP route. A radio
     -- enabled without an SSID must not wake cloud uploads or Web-first routing.
     self._network_recovery_generation=(tonumber(self._network_recovery_generation) or 0)+1
@@ -37518,11 +37543,18 @@ function Plugin:onNetworkConnected()
     logger.info("[MiuRead][ResumeSync] link event; checking connectivity", "generation=",generation)
     self:_wait_for_network("network-restored-sync",function(ready)
         if generation~=tonumber(self._network_recovery_generation) then return end
+        if HOME_SESSION.suspended==true or self._miuread_suspended==true then return end
         if not ready then
-            logger.warn("[MiuRead][ResumeSync] network_wait_timeout","source=network_restored")
+            logger.warn("[MiuRead][ResumeSync] network_wait_timeout","source=",source)
+            if HOME_SESSION.resume_network_pending and self:_network_radio_hint()~=false then
+                self:_schedule_network_restored(source)
+            end
             return
         end
-        logger.info("[MiuRead][ResumeSync] network_online","source=network_restored")
+        local after_resume=HOME_SESSION.resume_network_pending==true
+        HOME_SESSION.resume_network_pending=false
+        logger.info("[MiuRead][ResumeSync] network_online","source=",source)
+        self:_pump_finished_status(after_resume)
         self:_refresh_download_entitlement_state()
         self.sync:wake_offline_reading_time()
         if HomeView.is_shown() and not self:_active_reader_ui() then
@@ -37553,6 +37585,10 @@ function Plugin:onNetworkConnected()
         self:_schedule_hibernated_download_resume("network restored")
         self:_legacy_coordinate_schedule(18,"network restored")
     end,{initial_delay=.8,minimum_delay=2.5,max_wait=45,interval=2,require_online=true})
+end
+
+function Plugin:onNetworkConnected()
+    self:_schedule_network_restored()
     return false
 end
 
@@ -39058,11 +39094,7 @@ function Plugin:onResume()
     self._miuread_suspended=false
     HOME_SESSION.suspended=false
     StatusToast.set_blocked(false)
-    if self.ui and self.ui.document and self:_reader_session_is_weread() then
-        self:_retry_online_reader_cover()
-        self:_schedule_comment_overlay_refresh(true)
-        self:_schedule_next_comment_preload(4)
-    end
+    -- The network recovery callback handles remote covers and comments.
     -- The suspend freeze stops the download idle pump; re-arm it in case a
     -- hibernated download is still waiting for a memory window.
     self:_download_idle_pump_ensure("device resumed")
@@ -39082,6 +39114,7 @@ function Plugin:onResume()
     end
     self._wifi_suspend_want_on=nil
     self._wifi_suspend_intent_at=nil
+    HOME_SESSION.resume_network_pending=want_wifi==true or self:_network_radio_hint()==true
     if want_wifi==true then
         self:_wifi_resume_recover("resume")
     else
@@ -39090,6 +39123,7 @@ function Plugin:onResume()
         ReaderToolbar.invalidate()
         logger.info("[MiuRead][WiFi] resume restore skipped","reason=user_intent_off")
     end
+    if HOME_SESSION.resume_network_pending then self:_schedule_network_restored("resume") end
     -- ExtensionTask owns a stable-network retry gate. It never starts a
     -- transport directly on the raw wake edge, and WAIT_NETWORK can recover
     -- without consuming every mirror.
@@ -39196,14 +39230,6 @@ function Plugin:onResume()
         self:_close_home_for_reader("resume into reader")
         self:_ensure_reader_transition_guard("resume into reader")
         self:_set_foreground("reader")
-        if self:_reader_session_is_weread() then
-            UIManager:scheduleIn(2,function()
-                if resume_generation==self._resume_lifecycle_generation and not HOME_SESSION.suspended
-                    and self.ui and self.ui.document and not reader_close_active() then
-                    self:_refresh_personal_thoughts(self:_annotation_current_book_id(),false)
-                end
-            end)
-        end
         UIManager:nextTick(function()
             if self.ui and self.ui.document then
                 self:_sync_reader_toolbar_hooks("resume into reader")

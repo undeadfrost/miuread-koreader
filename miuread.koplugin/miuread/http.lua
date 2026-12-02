@@ -912,7 +912,8 @@ function Http:_request_once(opt)
             if callback_error then return nil,callback_error end
             if chunk then
                 if max_response_bytes and #chunk>max_response_bytes-total_bytes then
-                    callback_error="download exceeds configured size limit"
+                    callback_error="download exceeds configured size limit (received="..total_bytes
+                        ..", next_chunk="..#chunk..", limit="..max_response_bytes..")"
                     return nil,callback_error
                 end
                 if not first_data_at then first_data_at=clock_now() end
