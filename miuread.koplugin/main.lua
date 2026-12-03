@@ -13657,7 +13657,7 @@ function Plugin:_home_reboot_device(anchor,confirmed)
             self:_home_reboot_device(anchor,true)
         end)
     end
-    if self.ui and self.ui.document and self.sync and self.sync.reading_end_finalized~=true then
+    if self.ui and self.ui.document and self.sync and self.sync.reading_end_finalized~=true and not self._reading_end_bypass then
         return self:_reading_end_before_action("重启设备","重启 Kindle",function() self:_home_reboot_device(anchor,true) end)
     end
     self:_flush_before_power_action()
@@ -13676,7 +13676,7 @@ function Plugin:_home_poweroff_device(anchor,confirmed)
             self:_home_poweroff_device(anchor,true)
         end)
     end
-    if self.ui and self.ui.document and self.sync and self.sync.reading_end_finalized~=true then
+    if self.ui and self.ui.document and self.sync and self.sync.reading_end_finalized~=true and not self._reading_end_bypass then
         return self:_reading_end_before_action("关闭设备","关闭 Kindle",function() self:_home_poweroff_device(anchor,true) end)
     end
     self:_flush_before_power_action()
@@ -14039,7 +14039,7 @@ function Plugin:_quit_koreader(confirmed,anchor)
     elseif queued then detail="当前有一个排队任务，重新启动后仍会保留。" end
 
     local function exit_now()
-        if self.ui and self.ui.document and self.sync and self.sync.reading_end_finalized~=true then
+        if self.ui and self.ui.document and self.sync and self.sync.reading_end_finalized~=true and not self._reading_end_bypass then
             return self:_reading_end_before_action("退出 KOReader","退出 KOReader",function() exit_now() end)
         end
         self._safe_quit_pending=false
@@ -19234,7 +19234,7 @@ function Plugin:_show_koreader_reader_menu(back_callback)
 end
 
 function Plugin:_reader_open_native_filemanager()
-    if self.ui and self.ui.document and self.sync and self.sync.reading_end_finalized~=true then
+    if self.ui and self.ui.document and self.sync and self.sync.reading_end_finalized~=true and not self._reading_end_bypass then
         return self:_reading_end_before_action("返回 KOReader 文件管理器","返回 KOReader",function()
             self:_reader_open_native_filemanager()
         end)
@@ -22500,7 +22500,7 @@ function Plugin:return_to_miuread_home(reason)
             "reason=",tostring(reason or "reader surface"))
     end
     if self.ui and self.ui.document and self:_reader_session_is_weread()
-        and self.sync and self.sync.reading_end_finalized~=true then
+        and self.sync and self.sync.reading_end_finalized~=true and not self._reading_end_bypass then
         return self:_reading_end_before_action("返回觅阅主页","返回觅阅主页",function()
             self:return_to_miuread_home(reason)
         end)
@@ -34120,7 +34120,7 @@ function Plugin:update_settings_menu()
 end
 function Plugin:_restart_koreader(source)
     if self._koreader_restart_requested then return true end
-    if self.ui and self.ui.document and self.sync and self.sync.reading_end_finalized~=true then
+    if self.ui and self.ui.document and self.sync and self.sync.reading_end_finalized~=true and not self._reading_end_bypass then
         return self:_reading_end_before_action("重启 KOReader","重启 KOReader",function()
             self:_restart_koreader(source)
         end)
@@ -38198,7 +38198,9 @@ function Plugin:_reading_end_sync(reason,options,callback)
 end
 
 function Plugin:_reading_end_before_action(reason,after,action)
+    -- Entry guards at all six call sites check `_reading_end_bypass`; keep them in sync.
     if self.sync and self.sync.reading_end_finalized==true then return action() end
+    if self._reading_end_bypass then return action() end
     local fast_home=reason=="返回觅阅主页"
     local started=self:_reading_end_sync(reason,{
         show_status=false,after=after,timeout=5,
@@ -38206,7 +38208,26 @@ function Plugin:_reading_end_before_action(reason,after,action)
     },function(_ok)
         action()
     end)
-    if not started then return action() end
+    if not started then
+        -- The end-of-reading sync aborted (e.g. entitlement inactive). The action
+        -- must still run, but it re-enters this wrapper from its own entry guard;
+        -- without a bypass the two tail-call each other forever (~360 iters/s
+        -- measured on a single-core PW4) until the UI freezes. The counter is
+        -- reference-counted so nested guarded calls unwind correctly.
+        -- CONTRACT: every call site of this wrapper must mirror
+        -- `and not self._reading_end_bypass` in its own entry condition, or a new
+        -- entry point silently restores the loop.
+        self._reading_end_bypass=(self._reading_end_bypass or 0)+1
+        local ok,ret=pcall(action)
+        self._reading_end_bypass=self._reading_end_bypass-1
+        if self._reading_end_bypass<=0 then self._reading_end_bypass=nil end
+        if not ok then
+            logger.err("[MiuRead][ReadingEnd] action failed","reason=",tostring(reason),
+                "err=",tostring(ret):gsub("[%c]+"," "):sub(1,300))
+            error(ret,0)
+        end
+        return ret
+    end
     return true
 end
 
